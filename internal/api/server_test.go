@@ -1,33 +1,42 @@
 package api
 
 import (
+	"bufio"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/alephmelo/nagare/internal/logbroker"
 	"github.com/alephmelo/nagare/internal/models"
+	"github.com/alephmelo/nagare/internal/scheduler"
 )
 
 // newTestServer creates a minimal Server with an in-memory store and broker.
 func newTestServer(t *testing.T) (*Server, *models.Store, *logbroker.Broker) {
 	t.Helper()
-	store, err := models.NewStore("file::memory:?cache=shared")
+	store, err := models.NewStore(filepath.Join(t.TempDir(), "api.db"))
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
 	t.Cleanup(func() { store.Close() })
 	broker := logbroker.NewBroker()
-	srv := &Server{store: store, broker: broker}
+	srv := NewServer(store, scheduler.NewScheduler(store), nil, broker, nil, "")
 	return srv, store, broker
 }
 
 // newTestServerWithKey creates a Server configured with the given API key.
 func newTestServerWithKey(t *testing.T, apiKey string) (*Server, *models.Store) {
 	t.Helper()
-	store, err := models.NewStore("file::memory:?cache=shared")
+	store, err := models.NewStore(filepath.Join(t.TempDir(), "api.db"))
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -124,89 +133,99 @@ func TestAPIKeyMiddleware_BadScheme(t *testing.T) {
 	}
 }
 
-// TestAPIKeyMiddleware_QueryParam verifies that ?token= is accepted as a
-// fallback for EventSource/SSE clients that cannot send custom headers.
-func TestAPIKeyMiddleware_QueryParam(t *testing.T) {
-	srv, _ := newTestServerWithKey(t, "test-key-abc")
-	handler := srv.apiKeyMiddleware(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
+func TestProductionRouteAuthAndCORS(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	srv.apiKey = "dashboard-key"
+	srv.allowedOrigins = []string{"http://localhost:3000"}
+	handler := srv.routes(nil)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/runs/r1/tasks/t1/logs?token=test-key-abc", nil)
-	w := httptest.NewRecorder()
-	handler(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Errorf("expected 200 with valid ?token= param, got %d", w.Code)
+	preflight := httptest.NewRequest(http.MethodOptions, "/api/stats", nil)
+	preflight.Header.Set("Origin", "http://localhost:3000")
+	preflight.Header.Set("Access-Control-Request-Method", "GET")
+	preflight.Header.Set("Access-Control-Request-Headers", "Authorization")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, preflight)
+	if response.Code != http.StatusOK || response.Header().Get("Access-Control-Allow-Origin") != "http://localhost:3000" {
+		t.Fatalf("preflight = %d, headers = %v", response.Code, response.Header())
 	}
-}
 
-// TestAPIKeyMiddleware_WrongQueryParam verifies that a wrong ?token= returns 401.
-func TestAPIKeyMiddleware_WrongQueryParam(t *testing.T) {
-	srv, _ := newTestServerWithKey(t, "test-key-abc")
-	handler := srv.apiKeyMiddleware(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-
-	req := httptest.NewRequest(http.MethodGet, "/api/runs/r1/tasks/t1/logs?token=wrong", nil)
-	w := httptest.NewRecorder()
-	handler(w, req)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Errorf("expected 401 with wrong ?token= param, got %d", w.Code)
-	}
-}
-
-// TestStartRoutes_APIKeyProtection verifies that /api/stats requires auth when
-// a key is configured, and that /api/webhooks/ is exempt.
-func TestStartRoutes_APIKeyProtection(t *testing.T) {
-	srv, _ := newTestServerWithKey(t, "secret")
-
-	// Use a simple echo handler so we don't depend on scheduler/pool state.
-	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/stats", srv.apiKeyMiddleware(srv.corsMiddleware(ok)))
-	mux.HandleFunc("/api/webhooks/", srv.handleWebhook)
-
-	t.Run("stats without key → 401", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/stats", nil)
-		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, req)
-		if w.Code != http.StatusUnauthorized {
-			t.Errorf("expected 401, got %d", w.Code)
-		}
-	})
-
-	t.Run("stats with key → 200", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/stats", nil)
-		req.Header.Set("Authorization", "Bearer secret")
-		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, req)
-		if w.Code != http.StatusOK {
-			t.Errorf("expected 200, got %d", w.Code)
-		}
-	})
-
-	t.Run("webhooks without key → not 401 (exempt)", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/api/webhooks/some-path", nil)
-		w := httptest.NewRecorder()
-		// Call apiKeyMiddleware directly with a no-op to prove webhooks are NOT
-		// wrapped with apiKeyMiddleware — i.e. a request without a key is allowed
-		// through the webhook route.
-		noopHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
+	for _, test := range []struct {
+		name, path, auth string
+		code             int
+	}{
+		{"missing header", "/api/stats", "", http.StatusUnauthorized},
+		{"valid header", "/api/stats", "Bearer dashboard-key", http.StatusOK},
+		{"obsolete query authentication", "/api/stats?token=dashboard-key", "", http.StatusUnauthorized},
+		{"webhook routing", "/api/webhooks/missing", "", http.StatusNotFound},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, test.path, nil)
+			request.Header.Set("Origin", "http://localhost:3000")
+			request.Header.Set("Authorization", test.auth)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != test.code || response.Header().Get("Access-Control-Allow-Origin") != "http://localhost:3000" {
+				t.Fatalf("response = %d, headers = %v", response.Code, response.Header())
+			}
 		})
-		noopMux := http.NewServeMux()
-		// Webhooks registered WITHOUT apiKeyMiddleware.
-		noopMux.HandleFunc("/api/webhooks/", noopHandler)
-		noopMux.ServeHTTP(w, req)
-		if w.Code == http.StatusUnauthorized {
-			t.Errorf("webhooks should be exempt from API key auth, got 401")
+	}
+}
+
+func TestSignedWebhookCreatesRunWithInputsAndRedactsDAGSource(t *testing.T) {
+	srv, store, _ := newTestServer(t)
+	srv.apiKey = "dashboard-key"
+	dir := t.TempDir()
+	source := `
+id: incoming
+schedule: workflow_dispatch
+trigger:
+  type: webhook
+  path: /api/webhooks/provider
+  secret: a-test-signing-key
+  extract_payload:
+    REPOSITORY: .repository
+tasks:
+  - id: report
+    command: echo "$REPOSITORY"
+`
+	if err := os.WriteFile(filepath.Join(dir, "incoming.yml"), []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.scheduler.LoadDAGs(dir); err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"repository":"owned-project","labels":["reviewed"]}`
+	mac := hmac.New(sha256.New, []byte("a-test-signing-key"))
+	_, _ = io.WriteString(mac, payload)
+	request := httptest.NewRequest(http.MethodPost, "/api/webhooks/provider", strings.NewReader(payload))
+	request.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	response := httptest.NewRecorder()
+	handler := srv.routes(nil)
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("signed webhook = %d %s", response.Code, response.Body)
+	}
+	var result struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	run, err := store.GetDagRun(result.RunID)
+	if err != nil || run.Conf["REPOSITORY"] != "owned-project" || string(run.Inputs) != payload {
+		t.Fatalf("stored webhook run = %+v, %v", run, err)
+	}
+
+	for _, path := range []string{"/api/dags", "/api/dags/incoming/yaml"} {
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.Header.Set("Authorization", "Bearer dashboard-key")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusOK || strings.Contains(response.Body.String(), "a-test-signing-key") ||
+			!strings.Contains(response.Body.String(), "/api/webhooks/provider") {
+			t.Fatalf("DAG view %s = %d %s", path, response.Code, response.Body)
 		}
-	})
+	}
 }
 
 // TestSSELogsCompletedTask verifies that a completed task's stored output is
@@ -226,7 +245,7 @@ func TestSSELogsCompletedTask(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/runs/run1/tasks/run1_t1/logs", nil)
 	w := httptest.NewRecorder()
 
-	srv.handleTaskLogs(w, req)
+	srv.routes(nil).ServeHTTP(w, req)
 
 	resp := w.Result()
 	if resp.StatusCode != http.StatusOK {
@@ -251,7 +270,7 @@ func TestSSELogsTaskNotFound(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/runs/run1/tasks/nonexistent/logs", nil)
 	w := httptest.NewRecorder()
 
-	srv.handleTaskLogs(w, req)
+	srv.routes(nil).ServeHTTP(w, req)
 
 	if w.Code != http.StatusNotFound {
 		t.Errorf("expected 404, got %d", w.Code)
@@ -272,55 +291,30 @@ func TestSSELogsRunningTask(t *testing.T) {
 		Status: models.TaskRunning,
 	})
 
-	// Use a custom ResponseWriter that supports streaming (via http.Flusher).
-	pw, pr := newPipeResponseWriter()
-	req := httptest.NewRequest(http.MethodGet, "/api/runs/run2/tasks/run2_t1/logs", nil)
+	server := httptest.NewServer(srv.routes(nil))
+	t.Cleanup(server.Close)
+	client := server.Client()
+	client.Timeout = 2 * time.Second
+	response, err := client.Get(server.URL + "/api/runs/run2/tasks/run2_t1/logs?exact=true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body := bufio.NewReader(response.Body)
+	if hello, err := body.ReadString('\n'); err != nil || hello != ": connected\n" {
+		t.Fatalf("SSE connection = %q, %v", hello, err)
+	}
 
-	// Run handler in background — it blocks until broker closes.
-	handlerDone := make(chan struct{})
-	go func() {
-		defer close(handlerDone)
-		srv.handleTaskLogs(pw, req)
-	}()
-
-	// Publish a couple of lines then close the broker.
-	time.Sleep(20 * time.Millisecond) // let handler subscribe
 	broker.Publish("run2_t1", "hello")
 	broker.Publish("run2_t1", "world")
-	broker.Close("run2_t1")
-
-	// Wait for handler to finish.
-	select {
-	case <-handlerDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handler did not finish after broker closed")
+	broker.Cleanup("run2_t1")
+	tail, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatal(err)
 	}
-	pr.close()
-
-	body := pr.body()
 	for _, want := range []string{"hello", "world"} {
-		if !strings.Contains(body, "data: "+want) {
-			t.Errorf("expected %q in SSE body, got:\n%s", want, body)
+		if !strings.Contains(string(tail), "data: "+want) {
+			t.Errorf("expected %q in SSE body, got %s", want, tail)
 		}
 	}
 }
-
-// pipeResponseWriter is a simple streaming-capable ResponseWriter for tests.
-type pipeResponseWriter struct {
-	header http.Header
-	code   int
-	buf    strings.Builder
-	done   chan struct{}
-}
-
-func newPipeResponseWriter() (*pipeResponseWriter, *pipeResponseWriter) {
-	p := &pipeResponseWriter{header: make(http.Header), done: make(chan struct{})}
-	return p, p
-}
-
-func (p *pipeResponseWriter) Header() http.Header         { return p.header }
-func (p *pipeResponseWriter) WriteHeader(code int)        { p.code = code }
-func (p *pipeResponseWriter) Write(b []byte) (int, error) { return p.buf.Write(b) }
-func (p *pipeResponseWriter) Flush()                      {}
-func (p *pipeResponseWriter) close()                      { close(p.done) }
-func (p *pipeResponseWriter) body() string                { return p.buf.String() }

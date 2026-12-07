@@ -2,13 +2,14 @@ package models
 
 import (
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 )
 
 func TestNewStoreAndInitSchema(t *testing.T) {
 	// Use a shared in-memory db for testing so the connection pool shares the same db
-	store, err := NewStore("file::memory:?cache=shared")
+	store, err := NewStore(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
 		t.Fatalf("failed to initialize store: %v", err)
 	}
@@ -37,7 +38,7 @@ func TestNewStoreAndInitSchema(t *testing.T) {
 }
 
 func TestStoreQueries(t *testing.T) {
-	store, err := NewStore("file::memory:?cache=shared")
+	store, err := NewStore(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
 		t.Fatalf("failed to initialize store: %v", err)
 	}
@@ -79,7 +80,7 @@ func TestStoreQueries(t *testing.T) {
 		t.Errorf("expected 1 queued task with ID 'task_1', got %+v", queuedTasks)
 	}
 
-	if err := store.UpdateTaskInstanceStatus("task_1", TaskRunning); err != nil {
+	if err := setStoreTaskState(store, "task_1", TaskRunning, ""); err != nil {
 		t.Fatalf("failed to update task status: %v", err)
 	}
 
@@ -92,7 +93,7 @@ func TestStoreQueries(t *testing.T) {
 // TestTaskAttemptDefaultsToOne verifies that the first task instance for a
 // task is automatically assigned attempt number 1.
 func TestTaskAttemptDefaultsToOne(t *testing.T) {
-	store, err := NewStore("file::memory:?cache=shared&mode=memory")
+	store, err := NewStore(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
 		t.Fatalf("failed to initialize store: %v", err)
 	}
@@ -129,7 +130,7 @@ func TestTaskAttemptDefaultsToOne(t *testing.T) {
 // TestCreateNewAttemptOnRetry verifies that retrying a failed task inserts
 // a brand-new row (attempt=2) without modifying the original (attempt=1) row.
 func TestCreateNewAttemptOnRetry(t *testing.T) {
-	store, err := NewStore("file::memory:?cache=shared&mode=memory")
+	store, err := NewStore(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
 		t.Fatalf("failed to initialize store: %v", err)
 	}
@@ -153,11 +154,11 @@ func TestCreateNewAttemptOnRetry(t *testing.T) {
 	}
 
 	// Simulate the retry: create a 2nd attempt row
-	newID, err := store.CreateNewTaskAttempt("run_b1", "load")
+	result, err := store.RetryCurrentTaskAttempt("run_b1", "load", time.Now())
 	if err != nil {
-		t.Fatalf("CreateNewTaskAttempt: %v", err)
+		t.Fatalf("RetryCurrentTaskAttempt: %v", err)
 	}
-	if newID == "" {
+	if !result.Applied || result.Attempt.ID == "" {
 		t.Fatal("expected a non-empty new task instance ID")
 	}
 
@@ -187,7 +188,7 @@ func TestCreateNewAttemptOnRetry(t *testing.T) {
 // attempts exist for a task, GetLatestTaskAttempts returns only the most
 // recent one per task ID.
 func TestGetLatestTaskAttemptsReturnsMostRecent(t *testing.T) {
-	store, err := NewStore("file::memory:?cache=shared&mode=memory")
+	store, err := NewStore(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
 		t.Fatalf("failed to initialize store: %v", err)
 	}
@@ -236,52 +237,9 @@ func TestGetLatestTaskAttemptsReturnsMostRecent(t *testing.T) {
 	}
 }
 
-// TestAppendTaskOutput verifies that AppendTaskOutput accumulates lines
-// into the output column without overwriting previous content.
-func TestAppendTaskOutput(t *testing.T) {
-	store, err := NewStore("file::memory:?cache=shared&mode=memory")
-	if err != nil {
-		t.Fatalf("failed to initialize store: %v", err)
-	}
-	defer store.Close()
-
-	if err := store.CreateDagRun(&DagRun{
-		ID: "run_d1", DAGID: "dag_d", Status: RunRunning,
-		ExecDate: time.Now(), TriggerType: "manual", CreatedAt: time.Now(),
-	}); err != nil {
-		t.Fatalf("create run: %v", err)
-	}
-
-	ti := &TaskInstance{
-		ID: "run_d1_task1", RunID: "run_d1", TaskID: "task1",
-		Status: TaskRunning, Attempt: 1,
-		CreatedAt: time.Now(), UpdatedAt: time.Now(),
-	}
-	if err := store.CreateTaskInstance(ti); err != nil {
-		t.Fatalf("create task instance: %v", err)
-	}
-
-	lines := []string{"line one\n", "line two\n", "line three\n"}
-	for _, line := range lines {
-		if err := store.AppendTaskOutput("run_d1_task1", line); err != nil {
-			t.Fatalf("AppendTaskOutput: %v", err)
-		}
-	}
-
-	result, err := store.GetTaskInstance("run_d1_task1")
-	if err != nil {
-		t.Fatalf("GetTaskInstance: %v", err)
-	}
-
-	want := "line one\nline two\nline three\n"
-	if result.Output != want {
-		t.Errorf("expected output %q, got %q", want, result.Output)
-	}
-}
-
 func TestGetDagRunsPaginationAndFiltering(t *testing.T) {
 	// Use a new shared in-memory db specifically for this test to avoid state bleeding if running in parallel
-	store, err := NewStore("file::memory:?cache=shared&mode=memory")
+	store, err := NewStore(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
 		t.Fatalf("failed to initialize store: %v", err)
 	}
@@ -350,7 +308,7 @@ func TestGetDagRunsPaginationAndFiltering(t *testing.T) {
 }
 
 func TestGetSystemStats(t *testing.T) {
-	store, err := NewStore("file::memory:?cache=shared&mode=memory")
+	store, err := NewStore(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
 		t.Fatalf("failed to initialize store: %v", err)
 	}
@@ -394,7 +352,7 @@ func TestGetSystemStats(t *testing.T) {
 
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := NewStore("file::memory:?cache=shared&mode=memory")
+	s, err := NewStore(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -575,85 +533,16 @@ func TestCloudInstance_GetCostSummary(t *testing.T) {
 	}
 }
 
-func TestResetStaleTasks(t *testing.T) {
-	s := newTestStore(t)
-	now := time.Now()
-
-	// Create a dag run in 'running' state (simulating a run that was interrupted).
-	run := DagRun{
-		ID: "stale-run-1", DAGID: "my_dag", Status: RunRunning,
-		ExecDate: now, TriggerType: "scheduled", CreatedAt: now,
-	}
-	if err := s.CreateDagRun(&run); err != nil {
-		t.Fatalf("CreateDagRun: %v", err)
-	}
-
-	// One task running, one queued — both should become failed.
-	for _, ti := range []TaskInstance{
-		{ID: "t-running", RunID: "stale-run-1", TaskID: "t1", Status: TaskRunning, Attempt: 1, CreatedAt: now, UpdatedAt: now},
-		{ID: "t-queued", RunID: "stale-run-1", TaskID: "t2", Status: TaskQueued, Attempt: 1, CreatedAt: now, UpdatedAt: now},
-	} {
-		if err := s.CreateTaskInstance(&ti); err != nil {
-			t.Fatalf("CreateTaskInstance %s: %v", ti.ID, err)
-		}
-	}
-
-	// Create a task that is already succeeded — it must NOT be touched.
-	run2 := DagRun{
-		ID: "done-run-1", DAGID: "my_dag", Status: RunSuccess,
-		ExecDate: now, TriggerType: "scheduled", CreatedAt: now,
-	}
-	if err := s.CreateDagRun(&run2); err != nil {
-		t.Fatalf("CreateDagRun: %v", err)
-	}
-	success := TaskInstance{ID: "t-success", RunID: "done-run-1", TaskID: "t3", Status: TaskSuccess, Attempt: 1, CreatedAt: now, UpdatedAt: now}
-	if err := s.CreateTaskInstance(&success); err != nil {
-		t.Fatalf("CreateTaskInstance t-success: %v", err)
-	}
-
-	affected, err := s.ResetStaleTasks()
+func setStoreTaskState(store *Store, id string, status TaskStatus, output string) error {
+	attempt, err := store.GetTaskInstance(id)
 	if err != nil {
-		t.Fatalf("ResetStaleTasks: %v", err)
+		return err
 	}
-	if affected != 2 {
-		t.Errorf("expected 2 stale tasks reset, got %d", affected)
+	applied, err := store.CompareAndSetTaskAttempt(id, attempt.Status, TaskAttemptMutation{
+		Status: status, Output: output, SetOutput: output != "", UpdatedAt: time.Now().UTC(),
+	})
+	if err == nil && !applied {
+		return fmt.Errorf("test transition did not change attempt %s", id)
 	}
-
-	// Running and queued tasks should now be failed.
-	for _, id := range []string{"t-running", "t-queued"} {
-		ti, err := s.GetTaskInstance(id)
-		if err != nil {
-			t.Fatalf("GetTaskInstance %s: %v", id, err)
-		}
-		if ti.Status != TaskFailed {
-			t.Errorf("task %s: expected status=%s, got %s", id, TaskFailed, ti.Status)
-		}
-	}
-
-	// Successful task should be untouched.
-	ti, err := s.GetTaskInstance("t-success")
-	if err != nil {
-		t.Fatalf("GetTaskInstance t-success: %v", err)
-	}
-	if ti.Status != TaskSuccess {
-		t.Errorf("t-success: expected status=%s, got %s", TaskSuccess, ti.Status)
-	}
-
-	// The interrupted dag run should now be marked failed.
-	staleRun, err := s.GetDagRun("stale-run-1")
-	if err != nil {
-		t.Fatalf("GetDagRun stale-run-1: %v", err)
-	}
-	if staleRun.Status != RunFailed {
-		t.Errorf("stale-run-1: expected status=%s, got %s", RunFailed, staleRun.Status)
-	}
-
-	// The completed run should be untouched.
-	doneRun, err := s.GetDagRun("done-run-1")
-	if err != nil {
-		t.Fatalf("GetDagRun done-run-1: %v", err)
-	}
-	if doneRun.Status != RunSuccess {
-		t.Errorf("done-run-1: expected status=%s, got %s", RunSuccess, doneRun.Status)
-	}
+	return err
 }

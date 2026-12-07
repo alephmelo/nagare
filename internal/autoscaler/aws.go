@@ -3,14 +3,11 @@ package autoscaler
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/service/ec2"
-	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 
 	"github.com/alephmelo/nagare/internal/config"
 )
@@ -22,7 +19,7 @@ import (
 // SpinUp calls RunInstances with a minimal user-data script that:
 //  1. Downloads the nagare binary from NagareDownloadURL (or expects it
 //     pre-installed if an AMI with the binary is configured).
-//  2. Runs: nagare --worker --join <MasterAddr> --pools <pools> --token <Token>
+//  2. Runs: nagare --worker --join <MasterAddr> --pools <pools>, with the token in the worker environment
 //
 // All instances are tagged with:
 //
@@ -54,7 +51,7 @@ type AWSProvider struct {
 }
 
 // ec2Client is the subset of the AWS EC2 API that AWSProvider uses.
-// The full AWS SDK v2 implementation is in ec2RealClient (below).
+// The full AWS SDK v2 implementation is in aws_sdk.go.
 type ec2Client interface {
 	// RunInstances starts one EC2 instance and returns its instance ID.
 	RunInstances(ctx context.Context, req ec2RunRequest) (string, error)
@@ -108,20 +105,24 @@ func NewAWSProvider(cfg config.AWSProviderConfig) (*AWSProvider, error) {
 		return nil, fmt.Errorf("aws provider: subnet_id is required")
 	}
 
-	opts := []func(*awsconfig.LoadOptions) error{
-		awsconfig.WithRegion(cfg.Region),
+	if cfg.AMIID == "" {
+		return nil, fmt.Errorf("aws provider: ami_id is required")
 	}
-	if cfg.Profile != "" {
-		opts = append(opts, awsconfig.WithSharedConfigProfile(cfg.Profile))
+	if cfg.NagareDownloadURL != "" {
+		download, err := url.Parse(cfg.NagareDownloadURL)
+		if err != nil || download.Scheme != "https" || download.Host == "" {
+			return nil, fmt.Errorf("aws provider: nagare_download_url must be an HTTPS URL")
+		}
+		digest, err := hex.DecodeString(cfg.NagareDownloadSHA256)
+		if err != nil || len(digest) != 32 {
+			return nil, fmt.Errorf("aws provider: nagare_download_sha256 must contain a SHA-256 digest")
+		}
 	}
-
-	sdkCfg, err := awsconfig.LoadDefaultConfig(context.Background(), opts...)
+	client, err := newEC2Client(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("aws provider: load SDK config: %w", err)
+		return nil, err
 	}
-
-	svc := ec2.NewFromConfig(sdkCfg)
-	return &AWSProvider{cfg: cfg, ec2Client: &ec2RealClient{svc: svc}}, nil
+	return &AWSProvider{cfg: cfg, ec2Client: client}, nil
 }
 
 // newAWSProviderWithClient creates an AWSProvider with an injected ec2Client.
@@ -140,8 +141,10 @@ func (a *AWSProvider) Name() string { return "aws" }
 // from the configured NagareDownloadURL or relies on a pre-baked AMI.
 func (a *AWSProvider) SpinUp(ctx context.Context, req SpinUpRequest) (WorkerInstance, error) {
 	instanceType := a.cfg.InstanceType
+	costPerHour := a.cfg.CostPerHour
 	if req.NeedsGPU && a.cfg.GPUInstanceType != "" {
 		instanceType = a.cfg.GPUInstanceType
+		costPerHour = a.cfg.GPUCostPerHour
 	}
 
 	userData := a.buildUserData(req)
@@ -175,6 +178,7 @@ func (a *AWSProvider) SpinUp(ctx context.Context, req SpinUpRequest) (WorkerInst
 		Pools:        req.Pools,
 		InstanceType: instanceType,
 		Region:       a.cfg.Region,
+		CostPerHour:  costPerHour,
 		Status:       InstanceProvisioning,
 		CreatedAt:    time.Now(),
 	}, nil
@@ -230,112 +234,21 @@ func (a *AWSProvider) buildUserData(req SpinUpRequest) string {
 	sb.WriteString("#!/bin/bash\nset -euo pipefail\n")
 
 	if a.cfg.NagareDownloadURL != "" {
-		fmt.Fprintf(&sb, "curl -fsSL %q -o /usr/local/bin/nagare\n", a.cfg.NagareDownloadURL)
-		sb.WriteString("chmod +x /usr/local/bin/nagare\n")
+		sb.WriteString("nagare_download=$(mktemp)\ntrap 'rm -f -- \"$nagare_download\"' EXIT\n")
+		fmt.Fprintf(&sb, "curl --proto '=https' --proto-redir '=https' -fsSL -o \"$nagare_download\" -- %s\n", shellLiteral(a.cfg.NagareDownloadURL))
+		fmt.Fprintf(&sb, "printf '%%s  %%s\\n' %s \"$nagare_download\" | sha256sum --check --status\n", shellLiteral(strings.ToLower(a.cfg.NagareDownloadSHA256)))
+		sb.WriteString("install -m 0755 \"$nagare_download\" /usr/local/bin/nagare\n")
 	}
-
-	// Build the worker command.
-	cmd := fmt.Sprintf(
-		"/usr/local/bin/nagare --worker --join %q --pools %q",
-		req.MasterAddr,
-		strings.Join(req.Pools, ","),
-	)
 	if req.Token != "" {
-		cmd += fmt.Sprintf(" --token %q", req.Token)
+		fmt.Fprintf(&sb, "export NAGARE_WORKER_TOKEN=%s\n", shellLiteral(req.Token))
 	}
 
-	// Run in background, redirect output to syslog.
-	fmt.Fprintf(&sb, "nohup %s >> /var/log/nagare-worker.log 2>&1 &\n", cmd)
+	fmt.Fprintf(&sb, "nohup /usr/local/bin/nagare --worker --join %s --pools %s >> /var/log/nagare-worker.log 2>&1 &\n",
+		shellLiteral(req.MasterAddr), shellLiteral(strings.Join(req.Pools, ",")))
 	return sb.String()
 }
 
-// ── Real AWS SDK v2 client ────────────────────────────────────────────────────
-
-// ec2RealClient implements ec2Client using the AWS SDK v2 EC2 service.
-type ec2RealClient struct {
-	svc *ec2.Client
-}
-
-// RunInstances starts one EC2 instance and returns its EC2 instance ID.
-func (c *ec2RealClient) RunInstances(ctx context.Context, req ec2RunRequest) (string, error) {
-	input := &ec2.RunInstancesInput{
-		MinCount:         aws.Int32(1),
-		MaxCount:         aws.Int32(1),
-		ImageId:          aws.String(req.ImageID),
-		InstanceType:     ec2types.InstanceType(req.InstanceType),
-		SubnetId:         aws.String(req.SubnetID),
-		UserData:         aws.String(req.UserData),
-		SecurityGroupIds: []string{req.SecurityGroupID},
-	}
-	if req.KeyName != "" {
-		input.KeyName = aws.String(req.KeyName)
-	}
-	if req.IAMInstanceProfile != "" {
-		input.IamInstanceProfile = &ec2types.IamInstanceProfileSpecification{
-			Name: aws.String(req.IAMInstanceProfile),
-		}
-	}
-	if len(req.Tags) > 0 {
-		tags := make([]ec2types.Tag, 0, len(req.Tags))
-		for k, v := range req.Tags {
-			tags = append(tags, ec2types.Tag{Key: aws.String(k), Value: aws.String(v)})
-		}
-		input.TagSpecifications = []ec2types.TagSpecification{
-			{ResourceType: ec2types.ResourceTypeInstance, Tags: tags},
-		}
-	}
-
-	out, err := c.svc.RunInstances(ctx, input)
-	if err != nil {
-		return "", fmt.Errorf("RunInstances: %w", err)
-	}
-	if len(out.Instances) == 0 {
-		return "", fmt.Errorf("RunInstances: no instances returned")
-	}
-	return aws.ToString(out.Instances[0].InstanceId), nil
-}
-
-// TerminateInstances terminates the given EC2 instances.
-func (c *ec2RealClient) TerminateInstances(ctx context.Context, instanceIDs []string) error {
-	_, err := c.svc.TerminateInstances(ctx, &ec2.TerminateInstancesInput{
-		InstanceIds: instanceIDs,
-	})
-	if err != nil {
-		return fmt.Errorf("TerminateInstances: %w", err)
-	}
-	return nil
-}
-
-// DescribeInstances lists instances matching the given tag filters.
-func (c *ec2RealClient) DescribeInstances(ctx context.Context, tagFilters map[string]string) ([]ec2InstanceInfo, error) {
-	filters := make([]ec2types.Filter, 0, len(tagFilters))
-	for k, v := range tagFilters {
-		filters = append(filters, ec2types.Filter{
-			Name:   aws.String("tag:" + k),
-			Values: []string{v},
-		})
-	}
-
-	out, err := c.svc.DescribeInstances(ctx, &ec2.DescribeInstancesInput{
-		Filters: filters,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("DescribeInstances: %w", err)
-	}
-
-	var result []ec2InstanceInfo
-	for _, reservation := range out.Reservations {
-		for _, inst := range reservation.Instances {
-			tags := make(map[string]string, len(inst.Tags))
-			for _, t := range inst.Tags {
-				tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
-			}
-			result = append(result, ec2InstanceInfo{
-				InstanceID: aws.ToString(inst.InstanceId),
-				Tags:       tags,
-				State:      string(inst.State.Name),
-			})
-		}
-	}
-	return result, nil
+// shellLiteral encodes a value as one single-quoted shell word.
+func shellLiteral(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }

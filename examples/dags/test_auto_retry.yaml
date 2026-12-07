@@ -1,6 +1,6 @@
 id: test_auto_retry
 description: "A DAG that tests auto-retries"
-schedule: "0 0 * * *"
+schedule: "workflow_dispatch"
 tasks:
   - id: failing_job
     type: command

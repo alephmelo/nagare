@@ -1,9 +1,16 @@
 package cluster
 
 import (
+	"context"
+	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"io"
 	"log"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +35,8 @@ type Coordinator struct {
 	store         *models.Store
 	getDAG        func(string) (*models.DAGDef, bool)
 	broker        *logbroker.Broker
-	token         string        // shared secret; empty = no auth required
+	token         string
+	requireToken  bool
 	workerTimeout time.Duration // marks workers offline after this idle period
 	mu            sync.RWMutex
 	workers       map[string]*WorkerInfo // keyed by WorkerID
@@ -71,6 +79,12 @@ func (c *Coordinator) SetBroker(b *logbroker.Broker) {
 	c.broker = b
 }
 
+// RequireWorkerToken closes the remote worker protocol until a token has been
+// configured. Call it before serving requests to an authenticated master.
+func (c *Coordinator) RequireWorkerToken() {
+	c.requireToken = true
+}
+
 // SetAutoscaler wires up an autoscaler so the coordinator can notify it when
 // cloud workers come online or go stale.  Call this before starting the server.
 func (c *Coordinator) SetAutoscaler(a *autoscaler.Autoscaler) {
@@ -83,10 +97,40 @@ func (c *Coordinator) SetAutoscaler(a *autoscaler.Autoscaler) {
 func (c *Coordinator) WorkerActiveTasks(workerID string) int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if w, ok := c.workers[workerID]; ok {
+	if w := c.workers[workerID]; w != nil && w.Status == "online" {
 		return w.ActiveTasks
 	}
 	return 0
+}
+
+// TryDrainWorker reserves a worker with no active assignments for termination.
+// The returned callback reconciles the reservation with the provider result.
+func (c *Coordinator) TryDrainWorker(id string) (func(bool), bool) {
+	c.mu.Lock()
+	w := c.workers[id]
+	if w == nil || w.Status == "offline" {
+		c.mu.Unlock()
+		return func(bool) {}, true
+	}
+	if w.Status != "online" || w.ActiveTasks != 0 {
+		c.mu.Unlock()
+		return nil, false
+	}
+	w.Status = "draining"
+	c.mu.Unlock()
+	return func(terminated bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.workers[id] != w || w.Status != "draining" {
+			return
+		}
+		if terminated {
+			w.Status = "offline"
+			w.generation++
+		} else {
+			w.Status = "online"
+		}
+	}, true
 }
 
 // PoolStats returns a per-pool utilisation snapshot.  It counts queued tasks
@@ -101,16 +145,37 @@ func (c *Coordinator) PoolStats() map[string]autoscaler.PoolStats {
 
 	// Count queued tasks per pool by resolving the task's pool from the DAG definition.
 	queuedByPool := make(map[string]int)
+	gpuByPool := make(map[string]bool)
+	dagsByRun := make(map[string]*models.DAGDef)
 	for _, ti := range queued {
 		pool := "default"
+		needsGPU := false
 		if c.getDAG != nil {
-			if run, err := c.store.GetDagRun(ti.RunID); err == nil {
-				if dag, ok := c.getDAG(run.DAGID); ok {
-					pool = dag.TaskPool(ti.TaskID)
+			dag, loaded := dagsByRun[ti.RunID]
+			if !loaded {
+				if run, err := c.store.GetDagRunState(ti.RunID); err == nil {
+					dag, _ = c.getDAG(run.DAGID)
+				}
+				dagsByRun[ti.RunID] = dag
+			}
+			if dag != nil {
+				def := dag.FindTaskForInstance(ti.TaskID)
+				if def != nil {
+					if def.Type == "trigger_dag" {
+						continue
+					}
+					if def.Pool != "" {
+						pool = def.Pool
+					}
+					if def.Resources != nil {
+						count, _ := strconv.Atoi(def.Resources.GPUs)
+						needsGPU = def.Resources.GPUs == "all" || count > 0
+					}
 				}
 			}
 		}
 		queuedByPool[pool]++
+		gpuByPool[pool] = gpuByPool[pool] || needsGPU
 	}
 
 	// Count online workers per pool.
@@ -146,6 +211,7 @@ func (c *Coordinator) PoolStats() map[string]autoscaler.PoolStats {
 			QueuedTasks:   queuedByPool[pool],
 			ActiveWorkers: workersByPool[pool],
 			CloudWorkers:  cloudByPool[pool],
+			NeedsGPU:      gpuByPool[pool],
 		}
 	}
 
@@ -160,16 +226,20 @@ func (c *Coordinator) PoolStats() map[string]autoscaler.PoolStats {
 
 // Register upserts a worker registration (idempotent on re-register/heartbeat).
 func (c *Coordinator) Register(reg WorkerRegistration) {
+	if reg.WorkerID == "" {
+		return
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	existing, ok := c.workers[reg.WorkerID]
 	if ok {
 		// Update last-seen and pool list on re-register.
 		existing.LastSeen = time.Now()
-		existing.Status = "online"
+		if existing.Status != "draining" && !existing.IsCloudManaged {
+			existing.Status = "online"
+		}
 		if len(reg.Pools) > 0 {
-			existing.Pools = reg.Pools
+			existing.Pools = slices.Clone(reg.Pools)
 		}
 		if reg.MaxTasks > 0 {
 			existing.MaxTasks = reg.MaxTasks
@@ -177,31 +247,43 @@ func (c *Coordinator) Register(reg WorkerRegistration) {
 		if reg.Hostname != "" {
 			existing.Hostname = reg.Hostname
 		}
+		c.mu.Unlock()
 		return
 	}
 
+	if len(reg.Pools) == 0 {
+		reg.Pools = []string{"default"}
+	}
 	wi := &WorkerInfo{
 		WorkerID: reg.WorkerID,
-		Pools:    reg.Pools,
+		Pools:    slices.Clone(reg.Pools),
 		Hostname: reg.Hostname,
-		MaxTasks: reg.MaxTasks,
+		MaxTasks: max(1, reg.MaxTasks),
 		LastSeen: time.Now(),
 		Status:   "online",
 	}
+	c.workers[reg.WorkerID] = wi
+	c.mu.Unlock()
 
 	// Check if this is an autoscaler-provisioned worker.
 	if c.as != nil {
-		if instanceID, matched := c.as.TryClaimWorker(reg.WorkerID, reg.Pools); matched {
-			wi.IsCloudManaged = true
-			wi.CloudInstanceID = instanceID
+		instanceID, matched := c.as.InstanceIDForWorker(reg.WorkerID)
+		if !matched {
+			instanceID, matched = c.as.TryClaimWorker(reg.WorkerID, reg.Pools)
+		}
+		if matched {
+			c.mu.Lock()
+			if c.workers[reg.WorkerID] == wi {
+				wi.IsCloudManaged = true
+				wi.CloudInstanceID = instanceID
+			}
+			c.mu.Unlock()
 			log.Printf("Cluster: cloud worker %s registered (instance=%s, pools=%v)", reg.WorkerID, instanceID, reg.Pools)
+			return
 		}
 	}
 
-	c.workers[reg.WorkerID] = wi
-	if !wi.IsCloudManaged {
-		log.Printf("Cluster: worker %s registered (hostname=%s, pools=%v)", reg.WorkerID, reg.Hostname, reg.Pools)
-	}
+	log.Printf("Cluster: worker %s registered (hostname=%s, pools=%v)", reg.WorkerID, reg.Hostname, reg.Pools)
 }
 
 // ListWorkers returns a snapshot of all known workers.
@@ -211,7 +293,9 @@ func (c *Coordinator) ListWorkers() []WorkerInfo {
 
 	out := make([]WorkerInfo, 0, len(c.workers))
 	for _, w := range c.workers {
-		out = append(out, *w)
+		copy := *w
+		copy.Pools = slices.Clone(w.Pools)
+		out = append(out, copy)
 	}
 	return out
 }
@@ -221,19 +305,61 @@ func (c *Coordinator) ListWorkers() []WorkerInfo {
 // Cloud-managed workers that go stale are also reported to the autoscaler so
 // the underlying cloud resource can be terminated.
 func (c *Coordinator) ExpireStaleWorkers() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.ExpireStaleWorkersContext(context.Background())
+}
 
-	cutoff := time.Now().Add(-c.workerTimeout)
-	for _, w := range c.workers {
+// ExpireStaleWorkersContext performs worker expiry with a cancellable cloud
+// teardown. Release the coordinator lock before completing attempts or
+// notifying a provider.
+func (c *Coordinator) ExpireStaleWorkersContext(ctx context.Context) {
+	const replayWindow = 10 * time.Minute
+	const offlineWorkerRetention = 30 * time.Minute
+	now := time.Now()
+	cutoff := now.Add(-c.workerTimeout)
+	cloudInstances := make(map[string]struct{})
+	expiredAssignments := make(map[string]string)
+
+	c.mu.Lock()
+	for id, w := range c.workers {
 		if w.Status == "online" && w.LastSeen.Before(cutoff) {
 			w.Status = "offline"
+			w.generation++
 			log.Printf("Cluster: worker %s marked offline (last seen %v ago)", w.WorkerID, time.Since(w.LastSeen))
-
-			// Notify the autoscaler so it can terminate the cloud resource.
-			if c.as != nil && w.IsCloudManaged && w.CloudInstanceID != "" {
-				c.as.NotifyWorkerOffline(w.CloudInstanceID)
+		}
+		if w.Status != "offline" {
+			continue
+		}
+		if w.IsCloudManaged && w.CloudInstanceID != "" {
+			cloudInstances[w.CloudInstanceID] = struct{}{}
+		}
+		if w.ActiveTasks == 0 && w.LastSeen.Before(now.Add(-offlineWorkerRetention)) {
+			delete(c.workers, id)
+		}
+	}
+	for id, assignment := range c.assignments {
+		if !assignment.releasedAt.IsZero() {
+			if now.Sub(assignment.releasedAt) > replayWindow {
+				delete(c.assignments, id)
 			}
+			continue
+		}
+		if w := c.workers[assignment.workerID]; w == nil || w.Status == "offline" {
+			assignment.expired = true
+		}
+		if assignment.expired {
+			expiredAssignments[id] = assignment.workerID
+		}
+	}
+	c.mu.Unlock()
+
+	for id, workerID := range expiredAssignments {
+		if err := c.failExpiredAssignment(id, workerID, now); err != nil {
+			log.Printf("Cluster: recover task %s after worker expiry: %v", id, err)
+		}
+	}
+	if c.as != nil {
+		for id := range cloudInstances {
+			c.as.NotifyWorkerOfflineContext(ctx, id)
 		}
 	}
 }
@@ -248,7 +374,7 @@ func (c *Coordinator) Handler() http.Handler {
 	mux.HandleFunc("/api/workers/poll", c.authMiddleware(c.handlePoll))
 	mux.HandleFunc("/api/workers/result", c.authMiddleware(c.handleResult))
 	mux.HandleFunc("/api/workers/log", c.authMiddleware(c.handleLog))
-	mux.HandleFunc("/api/workers/tasks/", c.authMiddleware(c.handleTaskCancel))
+	mux.HandleFunc("/api/workers/tasks/{id}/cancel", c.authMiddleware(c.handleTaskCancel))
 	mux.HandleFunc("/api/workers", c.authMiddleware(c.handleListWorkers))
 
 	return mux
@@ -259,11 +385,15 @@ func (c *Coordinator) Handler() http.Handler {
 func (c *Coordinator) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if c.token == "" {
+			if c.requireToken {
+				http.Error(w, "remote workers require a configured token", http.StatusServiceUnavailable)
+				return
+			}
 			next(w, r)
 			return
 		}
-		auth := r.Header.Get("Authorization")
-		if !strings.HasPrefix(auth, "Bearer ") || strings.TrimPrefix(auth, "Bearer ") != c.token {
+		token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !bearer || subtle.ConstantTimeCompare([]byte(token), []byte(c.token)) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -281,6 +411,10 @@ func (c *Coordinator) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &reg) {
 		return
 	}
+	if reg.WorkerID == "" {
+		http.Error(w, "worker_id is required", http.StatusBadRequest)
+		return
+	}
 	c.Register(reg)
 	writeJSON(w, map[string]string{"status": "ok"})
 }
@@ -294,10 +428,13 @@ func (c *Coordinator) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.mu.Lock()
-	if w2, ok := c.workers[reg.WorkerID]; ok {
-		w2.LastSeen = time.Now()
-		w2.Status = "online"
+	registered := c.workers[reg.WorkerID]
+	if registered == nil || registered.Status == "offline" {
+		c.mu.Unlock()
+		http.Error(w, "worker must register", http.StatusNotFound)
+		return
 	}
+	registered.LastSeen = time.Now()
 	c.mu.Unlock()
 	writeJSON(w, map[string]string{"status": "ok"})
 }
@@ -318,22 +455,18 @@ func (c *Coordinator) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	poolSet := make(map[string]bool, len(req.Pools))
-	for _, p := range req.Pools {
-		poolSet[p] = true
-	}
-
-	// Enforce MaxTasks: check how many tasks this worker is currently running.
 	c.mu.RLock()
-	wi, workerKnown := c.workers[req.WorkerID]
-	var activeTasks, maxTasks int
-	if workerKnown {
-		activeTasks = wi.ActiveTasks
-		maxTasks = wi.MaxTasks
+	wi := c.workers[req.WorkerID]
+	if wi == nil || wi.Status == "offline" {
+		c.mu.RUnlock()
+		http.Error(w, "worker must register", http.StatusNotFound)
+		return
 	}
+	unavailable := wi.Status != "online" || wi.ActiveTasks >= wi.MaxTasks
+	pools := wi.Pools
 	c.mu.RUnlock()
 
-	if workerKnown && maxTasks > 0 && activeTasks >= maxTasks {
+	if unavailable {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -344,9 +477,14 @@ func (c *Coordinator) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	runs := make(map[string]*models.DagRun)
 	for _, ti := range queued {
-		run, err := c.store.GetDagRun(ti.RunID)
-		if err != nil {
+		run, loaded := runs[ti.RunID]
+		if !loaded {
+			run, _ = c.store.GetDagRun(ti.RunID)
+			runs[ti.RunID] = run
+		}
+		if run == nil {
 			continue
 		}
 		dag, ok := c.getDAG(run.DAGID)
@@ -354,21 +492,52 @@ func (c *Coordinator) handlePoll(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		assignment, err := worker.PrepareTaskAssignment(run, ti, dag)
+		taskDef := dag.FindTaskForInstance(ti.TaskID)
+		if taskDef == nil || taskDef.Type == "trigger_dag" {
+			continue
+		}
+		poolName := taskDef.Pool
+		if poolName == "" {
+			poolName = "default"
+		}
+		if !slices.Contains(pools, poolName) || (len(req.Pools) > 0 && !slices.Contains(req.Pools, poolName)) {
+			continue
+		}
+		assignment, prepareErr := worker.PrepareTaskAssignment(run, ti, dag)
+		if prepareErr != nil {
+			// A malformed assignment still goes through the guarded attempt
+			// lifecycle so it can fail deterministically in a remote-only pool.
+			assignment = &worker.TaskAssignment{Retries: taskDef.Retries}
+		}
+
+		disposition, err := c.claimRemote(req.WorkerID, poolName, ti, assignment, time.Now())
+		if errors.Is(err, errWorkerUnavailable) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if err != nil {
+			http.Error(w, "store error", http.StatusInternalServerError)
+			return
+		}
+		if disposition != tasklifecycle.Applied {
+			continue
+		}
+		if prepareErr != nil {
+			_, err := c.completeRemote(TaskResult{
+				TaskInstanceID: ti.ID, WorkerID: req.WorkerID, Status: "failed", Output: prepareErr.Error(),
+			}, time.Now())
+			if err != nil {
+				c.expireRemoteAssignment(ti.ID, req.WorkerID)
+				http.Error(w, "store error", http.StatusInternalServerError)
+				return
+			}
 			continue
 		}
 
-		if !poolSet[dag.TaskPool(ti.TaskID)] {
-			continue
+		w.Header().Set("Content-Type", "application/json")
+		if writeErr := json.NewEncoder(w).Encode(assignment); writeErr != nil || r.Context().Err() != nil {
+			c.expireRemoteAssignment(ti.ID, req.WorkerID)
 		}
-
-		disposition, err := c.claimRemote(req.WorkerID, ti, assignment, time.Now())
-		if err != nil || disposition != tasklifecycle.Applied {
-			continue
-		}
-
-		writeJSON(w, assignment.ToDTO())
 		return
 	}
 
@@ -393,7 +562,14 @@ func (c *Coordinator) handleResult(w http.ResponseWriter, r *http.Request) {
 
 	completion, err := c.completeRemote(res, time.Now())
 	if err != nil {
-		http.Error(w, "store error", http.StatusInternalServerError)
+		switch {
+		case errors.Is(err, errAttemptOwnership):
+			http.Error(w, errAttemptOwnership.Error(), http.StatusForbidden)
+		case finishedAssignmentError(err):
+			http.Error(w, "task attempt has already finished", http.StatusConflict)
+		default:
+			http.Error(w, "store error", http.StatusInternalServerError)
+		}
 		return
 	}
 
@@ -424,11 +600,6 @@ func (c *Coordinator) handleResult(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if completion.cleanup && c.broker != nil {
-		c.broker.Close(res.TaskInstanceID)
-		c.broker.Cleanup(res.TaskInstanceID)
-	}
-
 	if completion.disposition == tasklifecycle.Applied {
 		log.Printf("Cluster: task %s reported %s by remote worker", res.TaskInstanceID, res.Status)
 	}
@@ -441,6 +612,17 @@ func (c *Coordinator) handleLog(w http.ResponseWriter, r *http.Request) {
 	}
 	var batch LogBatch
 	if !decodeJSON(w, r, &batch) {
+		return
+	}
+	ownership, err := c.findRemoteAssignment(batch.TaskInstanceID, batch.WorkerID)
+	if err != nil {
+		http.Error(w, errAttemptOwnership.Error(), http.StatusForbidden)
+		return
+	}
+	ownership.mu.Lock()
+	defer ownership.mu.Unlock()
+	if !ownership.releasedAt.IsZero() {
+		http.Error(w, "task attempt has already finished", http.StatusConflict)
 		return
 	}
 
@@ -459,21 +641,17 @@ func (c *Coordinator) handleTaskCancel(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	// Path: /api/workers/tasks/{id}/cancel
-	parts := strings.Split(strings.TrimSuffix(r.URL.Path, "/"), "/")
-	if len(parts) < 5 {
-		http.Error(w, "invalid path", http.StatusBadRequest)
-		return
-	}
-	taskInstanceID := parts[len(parts)-2] // .../{id}/cancel
-
-	inst, err := c.store.GetTaskInstance(taskInstanceID)
-	if err != nil {
+	inst, err := c.store.GetTaskInstance(r.PathValue("id"))
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
 		http.Error(w, "task not found", http.StatusNotFound)
 		return
+	case err != nil:
+		http.Error(w, "store error", http.StatusInternalServerError)
+		return
 	}
 
-	writeJSON(w, CancelCheck{Cancel: inst.Status == models.TaskCancelled})
+	writeJSON(w, CancelCheck{Cancel: inst.Status != models.TaskRunning})
 }
 
 func (c *Coordinator) handleListWorkers(w http.ResponseWriter, r *http.Request) {
@@ -498,11 +676,28 @@ func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, v interface{}) bool {
-	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
-		http.Error(w, "invalid body", http.StatusBadRequest)
+	maxBytes := int64(1 << 20)
+	if r.URL.Path == "/api/workers/result" {
+		// JSON escaping can expand each captured output byte by six.
+		maxBytes = 6*worker.MaxTaskOutputBytes + (64 << 10)
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	decoder := json.NewDecoder(r.Body)
+	err := decoder.Decode(v)
+	if err == nil {
+		var extra json.RawMessage
+		err = decoder.Decode(&extra)
+		if errors.Is(err, io.EOF) {
+			return true
+		}
+	}
+	var excess *http.MaxBytesError
+	if errors.As(err, &excess) {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return false
 	}
-	return true
+	http.Error(w, "invalid body", http.StatusBadRequest)
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, v interface{}) {

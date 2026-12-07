@@ -324,9 +324,9 @@ func TestEvaluateRunDoesNotOverwriteKillFromStaleActiveSnapshot(t *testing.T) {
 		t.Fatalf("KillDagRun: %v", err)
 	}
 
-	sched.orchestrate.Lock()
+	unlock := sched.lockRun("run-1")
 	retries, evaluateErr := sched.evaluateRunLocked(active[0], now.Add(time.Second))
-	sched.orchestrate.Unlock()
+	unlock()
 	if evaluateErr != nil {
 		t.Fatalf("evaluate stale active observation: %v", evaluateErr)
 	}

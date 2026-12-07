@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -36,13 +37,15 @@ func TestGetRunInspectionInputsUsesOneReadSnapshot(t *testing.T) {
 
 	runRead := make(chan struct{})
 	continueRead := make(chan struct{})
+	releaseRead := sync.OnceFunc(func() { close(continueRead) })
+	defer releaseRead()
 	type readResult struct {
 		input *RunInspectionInputs
 		err   error
 	}
 	result := make(chan readResult, 1)
 	go func() {
-		input, readErr := store.getRunInspectionInputs(context.Background(), "run", func() {
+		input, readErr := store.getRunInspectionInputs(context.Background(), "run", true, func() {
 			close(runRead)
 			<-continueRead
 		})
@@ -79,7 +82,7 @@ func TestGetRunInspectionInputsUsesOneReadSnapshot(t *testing.T) {
 	if err := writer.Commit(); err != nil {
 		t.Fatalf("writer commit: %v", err)
 	}
-	close(continueRead)
+	releaseRead()
 
 	snapshot := <-result
 	if snapshot.err != nil {

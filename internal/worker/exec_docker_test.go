@@ -25,6 +25,8 @@ func TestParseMemory(t *testing.T) {
 		{"0m", false, 0},
 		{"", true, 0},
 		{"abc", true, 0},
+		{"-512m", true, 0},
+		{"9223372036854775807g", true, 0},
 	}
 
 	for _, tc := range cases {
@@ -50,17 +52,14 @@ func TestParseMemory(t *testing.T) {
 // ---- gpuCount ---------------------------------------------------------------
 
 func TestGPUCount(t *testing.T) {
-	if gpuCount("all") != -1 {
-		t.Errorf("expected -1 for 'all'")
+	for input, want := range map[string]int{"all": -1, "2": 2, "0": 0} {
+		count, err := gpuCount(input)
+		if err != nil || count != want {
+			t.Errorf("gpuCount(%q) = %d, %v, want %d", input, count, err, want)
+		}
 	}
-	if gpuCount("2") != 2 {
-		t.Errorf("expected 2 for '2'")
-	}
-	if gpuCount("0") != -1 {
-		t.Errorf("expected -1 (invalid) for '0'")
-	}
-	if gpuCount("bad") != -1 {
-		t.Errorf("expected -1 (invalid) for 'bad'")
+	if _, err := gpuCount("bad"); err == nil {
+		t.Error("expected an invalid GPU count error")
 	}
 }
 
@@ -70,7 +69,10 @@ func TestBuildResourceConfig_CPUs(t *testing.T) {
 	assignment := &TaskAssignment{
 		Resources: &models.ResourcesDef{CPUs: "2.5"},
 	}
-	cfg := buildResourceConfig(assignment)
+	cfg, err := buildResourceConfig(assignment)
+	if err != nil {
+		t.Fatal(err)
+	}
 	expected := int64(2.5 * 1e9)
 	if cfg.NanoCPUs != expected {
 		t.Errorf("NanoCPUs: got %d, want %d", cfg.NanoCPUs, expected)
@@ -81,7 +83,10 @@ func TestBuildResourceConfig_Memory(t *testing.T) {
 	assignment := &TaskAssignment{
 		Resources: &models.ResourcesDef{Memory: "256m"},
 	}
-	cfg := buildResourceConfig(assignment)
+	cfg, err := buildResourceConfig(assignment)
+	if err != nil {
+		t.Fatal(err)
+	}
 	expected := int64(256 * 1024 * 1024)
 	if cfg.Memory != expected {
 		t.Errorf("Memory: got %d, want %d", cfg.Memory, expected)
@@ -92,7 +97,10 @@ func TestBuildResourceConfig_GPUs(t *testing.T) {
 	assignment := &TaskAssignment{
 		Resources: &models.ResourcesDef{GPUs: "all"},
 	}
-	cfg := buildResourceConfig(assignment)
+	cfg, err := buildResourceConfig(assignment)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(cfg.DeviceRequests) != 1 {
 		t.Fatalf("expected 1 DeviceRequest, got %d", len(cfg.DeviceRequests))
 	}
@@ -110,9 +118,15 @@ func TestBuildResourceConfig_GPUs(t *testing.T) {
 
 func TestBuildResourceConfig_Nil(t *testing.T) {
 	assignment := &TaskAssignment{}
-	cfg := buildResourceConfig(assignment)
+	cfg, err := buildResourceConfig(assignment)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if cfg.NanoCPUs != 0 || cfg.Memory != 0 || len(cfg.DeviceRequests) != 0 {
-		t.Errorf("expected empty config for nil Resources, got %+v", cfg)
+		t.Errorf("expected no requested CPU, memory, or GPUs, got %+v", cfg)
+	}
+	if cfg.PidsLimit == nil || *cfg.PidsLimit != 256 {
+		t.Error("expected a bounded default PID limit")
 	}
 }
 

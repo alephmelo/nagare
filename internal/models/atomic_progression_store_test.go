@@ -213,7 +213,7 @@ func TestPromoteTaskAttemptForRunSnapshot(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetLatestTaskAttempts: %v", err)
 		}
-		if err := store.UpdateTaskInstanceStatus("promotion-stale_parent", TaskFailed); err != nil {
+		if err := setStoreTaskState(store, "promotion-stale_parent", TaskFailed, ""); err != nil {
 			t.Fatalf("change predecessor: %v", err)
 		}
 
@@ -689,7 +689,7 @@ func TestEnsureTaskInstanceForRunSnapshotAppliesAndReplays(t *testing.T) {
 	if err != nil || result != GuardedTaskPromotionStale {
 		t.Fatalf("old-snapshot replay = (%v, %v), want (Stale, nil)", result, err)
 	}
-	if err := store.UpdateTaskInstanceStatus(child.ID, TaskQueued); err != nil {
+	if err := setStoreTaskState(store, child.ID, TaskQueued, ""); err != nil {
 		t.Fatalf("advance persisted child lifecycle: %v", err)
 	}
 	current, err := store.GetLatestTaskAttempts(parent.RunID)
@@ -1110,9 +1110,7 @@ func TestEnsureTaskInstanceValidatesImmutableItemBinding(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("first EnsureTaskInstance = (%v, %v), want (true, nil)", created, err)
 	}
-	if err := store.UpdateTaskInstanceStatusAndOutput(
-		instance.ID, TaskRunning, "progressed output",
-	); err != nil {
+	if err := setStoreTaskState(store, instance.ID, TaskRunning, "progressed output"); err != nil {
 		t.Fatalf("progress task: %v", err)
 	}
 	created, err = store.EnsureTaskInstance(&instance)

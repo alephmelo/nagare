@@ -5,16 +5,15 @@ package runinspection
 import (
 	"context"
 	"sort"
-	"strconv"
-	"strings"
 	"time"
 
+	"github.com/alephmelo/nagare/internal/events"
+	"github.com/alephmelo/nagare/internal/mapid"
 	"github.com/alephmelo/nagare/internal/models"
-	"github.com/alephmelo/nagare/internal/scheduler"
 )
 
 type inputReader interface {
-	GetRunInspectionInputs(context.Context, string) (*models.RunInspectionInputs, error)
+	ReadRunInspectionInputs(context.Context, string, bool) (*models.RunInspectionInputs, error)
 }
 
 // Definitions supplies the immutable DAG definition and resolves scheduler
@@ -69,7 +68,7 @@ type Attempt struct {
 	DisplaySequence int               `json:"display_sequence"`
 	Status          models.TaskStatus `json:"status"`
 	Command         string            `json:"command"`
-	Output          string            `json:"output"`
+	Output          *string           `json:"output,omitempty"`
 	ItemValue       *string           `json:"item_value"`
 	CreatedAt       time.Time         `json:"created_at"`
 	UpdatedAt       time.Time         `json:"updated_at"`
@@ -78,6 +77,7 @@ type Attempt struct {
 	DurationMs      *int64            `json:"duration_ms"`
 	Metrics         *Metrics          `json:"metrics,omitempty"`
 	Logs            Logs              `json:"logs"`
+	Wait            *events.Wait      `json:"wait,omitempty"`
 }
 
 type Logs struct {
@@ -95,7 +95,12 @@ type Metrics struct {
 }
 
 func (q *Query) Inspect(ctx context.Context, runID string) (*RunInspection, error) {
-	input, err := q.reader.GetRunInspectionInputs(ctx, runID)
+	return q.InspectWithOutput(ctx, runID, true)
+}
+
+// InspectWithOutput lets polling clients load metadata without copying logs.
+func (q *Query) InspectWithOutput(ctx context.Context, runID string, includeOutput bool) (*RunInspection, error) {
+	input, err := q.reader.ReadRunInspectionInputs(ctx, runID, includeOutput)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +128,7 @@ func (q *Query) Inspect(ctx context.Context, runID string) (*RunInspection, erro
 
 	grouped := make(map[string][]models.TaskInstance)
 	for _, persisted := range input.Attempts {
-		publicID := scheduler.PublicTaskID(persisted.TaskID)
+		publicID := mapid.Public(persisted.TaskID)
 		if _, exists := grouped[publicID]; !exists {
 			order = append(order, publicID)
 		}
@@ -166,8 +171,8 @@ func (q *Query) Inspect(ctx context.Context, runID string) (*RunInspection, erro
 		attempts := grouped[id]
 		commandTemplate := task.Command
 		sort.SliceStable(attempts, func(i, j int) bool {
-			iGeneration := mappedGeneration(attempts[i].TaskID)
-			jGeneration := mappedGeneration(attempts[j].TaskID)
+			iGeneration := mapid.Generation(attempts[i].TaskID)
+			jGeneration := mapid.Generation(attempts[j].TaskID)
 			if iGeneration != jGeneration {
 				return iGeneration < jGeneration
 			}
@@ -184,34 +189,24 @@ func (q *Query) Inspect(ctx context.Context, runID string) (*RunInspection, erro
 				persisted,
 				id,
 				commandTemplate,
-				mappedGeneration(persisted.TaskID),
+				mapid.Generation(persisted.TaskID),
 				i+1,
 				metrics[persisted.ID],
+				includeOutput,
 			)
+			if wait, ok := input.Waits[persisted.ID]; ok {
+				attempt.Wait = &wait
+			}
 			task.Attempts = append(task.Attempts, attempt)
 		}
 		if len(task.Attempts) > 0 {
 			current := task.Attempts[len(task.Attempts)-1]
 			task.CurrentAttempt = &current
-			if current.ItemValue != nil {
-				task.Command = strings.ReplaceAll(task.Command, "{{item}}", *current.ItemValue)
-			}
+
 		}
 		result.LogicalTasks = append(result.LogicalTasks, task)
 	}
 	return result, nil
-}
-
-func mappedGeneration(taskID string) int {
-	publicID := scheduler.PublicTaskID(taskID)
-	if publicID == taskID {
-		return 1
-	}
-	generation, err := strconv.Atoi(strings.TrimPrefix(taskID[len(publicID):], "@g"))
-	if err != nil {
-		return 1
-	}
-	return generation
 }
 
 func projectRun(run models.DagRun) Run {
@@ -233,6 +228,7 @@ func projectAttempt(
 	generation int,
 	displaySequence int,
 	metric *models.TaskMetrics,
+	includeOutput bool,
 ) Attempt {
 	var completed *time.Time
 	var duration *int64
@@ -244,9 +240,9 @@ func projectAttempt(
 			duration = &ms
 		}
 	}
-	command := commandTemplate
-	if value.ItemValue != nil {
-		command = strings.ReplaceAll(command, "{{item}}", *value.ItemValue)
+	var output *string
+	if includeOutput {
+		output = &value.Output
 	}
 	var projectedMetric *Metrics
 	if metric != nil {
@@ -259,7 +255,7 @@ func projectAttempt(
 	return Attempt{
 		ID: value.ID, TaskID: publicTaskID, Attempt: value.Attempt,
 		Generation: generation, DisplaySequence: displaySequence,
-		Status: value.Status, Command: command, Output: value.Output, ItemValue: value.ItemValue,
+		Status: value.Status, Command: commandTemplate, Output: output, ItemValue: value.ItemValue,
 		CreatedAt: value.CreatedAt, UpdatedAt: value.UpdatedAt,
 		StartedAt: value.StartedAt, CompletedAt: completed, DurationMs: duration,
 		Metrics: projectedMetric, Logs: Logs{TaskAttemptID: value.ID, Exact: true},
@@ -273,21 +269,18 @@ func recordsCompletion(value models.TaskInstance) bool {
 	return value.Status == models.TaskSuccess ||
 		value.Status == models.TaskFailed ||
 		value.Status == models.TaskUpForRetry ||
-		value.Status == models.TaskCancelled
+		value.Status == models.TaskCancelled ||
+		value.Status == models.TaskSkipped
 }
 
 func mappedParent(id string, definitions map[string]*models.TaskDef) (string, bool) {
 	if _, exact := definitions[id]; exact {
 		return "", false
 	}
-	open := strings.LastIndexByte(id, '[')
-	if open <= 0 || !strings.HasSuffix(id, "]") {
+	parent, ok := mapid.SplitChild(id)
+	if !ok {
 		return "", false
 	}
-	if _, err := strconv.Atoi(id[open+1 : len(id)-1]); err != nil {
-		return "", false
-	}
-	parent := id[:open]
 	def := definitions[parent]
 	return parent, def != nil && def.Type == "map"
 }

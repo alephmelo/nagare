@@ -33,7 +33,7 @@ tasks:
   - id: map
     type: map
     map_over: source
-    command: echo {{item}}
+    command: echo "$NAGARE_MAP_ITEM"
 `)
 	if err := os.WriteFile(filepath.Join(dagsDir, "exact-logs.yaml"), dag, 0o600); err != nil {
 		t.Fatalf("write DAG: %v", err)

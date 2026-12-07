@@ -13,8 +13,8 @@ import (
 func TestManualMapRetryUsesGuardedSetupOwnership(t *testing.T) {
 	store, sched, runID := newMapTestScheduler(t, 1)
 	_, parent := createSourceAndParent(t, store, runID, `["item"]`, 1, models.TaskFailed)
-	if err := store.UpdateDagRunStatus(runID, models.RunFailed); err != nil {
-		t.Fatalf("UpdateDagRunStatus: %v", err)
+	if applied, err := store.CompareAndSetDagRunStatus(runID, models.RunRunning, models.RunFailed, time.Now()); err != nil || !applied {
+		t.Fatalf("CompareAndSetDagRunStatus: %t, %v", applied, err)
 	}
 
 	if err := sched.RetryTask(runID, parent.TaskID); err != nil {
@@ -186,9 +186,9 @@ func TestEvaluateMissingDAGUsesGuardedTerminalState(t *testing.T) {
 			})
 			sched := NewScheduler(store)
 
-			sched.orchestrate.Lock()
+			unlock := sched.lockRun("run-1")
 			_, err := sched.evaluateRunLocked(models.DagRun{ID: "run-1"}, now)
-			sched.orchestrate.Unlock()
+			unlock()
 			if err == nil {
 				t.Fatal("evaluateRunLocked error = nil, want missing-DAG diagnostic")
 			}
@@ -532,9 +532,9 @@ func TestStaleSuccessEvaluationReevaluatesAfterRetrySuccessor(t *testing.T) {
 		t.Fatalf("RetryCurrent = (%v, %v), want (Applied, nil)", disposition, err)
 	}
 
-	sched.orchestrate.Lock()
+	unlock := sched.lockRun(run.ID)
 	err = sched.applyProgressionLocked(run, dag, staleTasks, now.Add(2*time.Second))
-	sched.orchestrate.Unlock()
+	unlock()
 	if err != nil {
 		t.Fatalf("apply stale success progression: %v", err)
 	}
@@ -566,13 +566,13 @@ func TestStaleSuccessEvaluationReevaluatesAfterCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetLatestTaskAttempts: %v", err)
 	}
-	if err := store.UpdateTaskInstanceStatus("success", models.TaskCancelled); err != nil {
+	if err := setSchedulerTaskState(store, "success", models.TaskCancelled); err != nil {
 		t.Fatalf("cancel successful snapshot fixture: %v", err)
 	}
 
-	sched.orchestrate.Lock()
+	unlock := sched.lockRun(run.ID)
 	err = sched.applyProgressionLocked(run, dag, staleTasks, now.Add(2*time.Second))
-	sched.orchestrate.Unlock()
+	unlock()
 	if err != nil {
 		t.Fatalf("apply stale success progression: %v", err)
 	}
@@ -616,11 +616,11 @@ func TestManualRetryDoesNotReopenAfterSuccessorCancellation(t *testing.T) {
 		t.Fatalf("CancelAttempt = (%v, %v), want (Applied, nil)", disposition, err)
 	}
 
-	sched.orchestrate.Lock()
+	unlock := sched.lockRun(run.ID)
 	err = sched.applyProgressionIntentLocked(
 		run, dag, staleTasks, now.Add(3*time.Second), progressionManualRetry,
 	)
-	sched.orchestrate.Unlock()
+	unlock()
 	if err != nil {
 		t.Fatalf("apply stale manual retry progression: %v", err)
 	}

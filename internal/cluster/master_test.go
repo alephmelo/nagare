@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,13 +23,15 @@ import (
 
 func newTestStore(t *testing.T) *models.Store {
 	t.Helper()
-	// Use a unique named in-memory DB per test so parallel tests don't share state.
-	dsn := fmt.Sprintf("file:%s?mode=memory&cache=private&_busy_timeout=5000", t.Name())
-	store, err := models.NewStore(dsn)
+	store, err := models.NewStore(filepath.Join(t.TempDir(), "cluster.db"))
 	if err != nil {
 		t.Fatalf("create test store: %v", err)
 	}
-	t.Cleanup(func() { store.Close() })
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
 	return store
 }
 
@@ -124,11 +127,9 @@ func TestCoordinator_Heartbeat(t *testing.T) {
 
 func TestCoordinator_OfflineAfterTimeout(t *testing.T) {
 	store := newTestStore(t)
-	// Very short timeout so we can test expiry quickly.
-	coord := cluster.NewCoordinator(store, nil, 50*time.Millisecond, "")
+	coord := cluster.NewCoordinator(store, nil, 0, "")
 	coord.Register(cluster.WorkerRegistration{WorkerID: "w1", Pools: []string{"default"}, MaxTasks: 1})
 
-	time.Sleep(200 * time.Millisecond)
 	coord.ExpireStaleWorkers()
 
 	workers := coord.ListWorkers()
@@ -156,6 +157,7 @@ func TestCoordinator_Poll_NoWork(t *testing.T) {
 }
 
 func TestCoordinator_Poll_AssignsMatchingTask(t *testing.T) {
+	t.Setenv("NAGARE_API_KEY", "test-key")
 	store := newTestStore(t)
 
 	dag := newTestDag()
@@ -191,6 +193,12 @@ func TestCoordinator_Poll_AssignsMatchingTask(t *testing.T) {
 	}
 	if assignment.Command != "echo hello" {
 		t.Errorf("expected command 'echo hello', got %q", assignment.Command)
+	}
+
+	for _, entry := range assignment.Env {
+		if strings.HasPrefix(entry, "NAGARE_API_KEY=") || strings.HasPrefix(entry, "PATH=") {
+			t.Errorf("assignment included a host environment key: %s", strings.SplitN(entry, "=", 2)[0])
+		}
 	}
 
 	// Task should be marked running in DB.
@@ -239,79 +247,31 @@ func TestCoordinator_Poll_IgnoresNonMatchingPool(t *testing.T) {
 
 // ----- result ----------------------------------------------------------------
 
-func TestCoordinator_Result_Success(t *testing.T) {
-	store := newTestStore(t)
-	broker := logbroker.NewBroker()
-	coord := cluster.NewCoordinator(store, nil, 30*time.Second, "")
-	coord.SetBroker(broker)
-	mux := coord.Handler()
-
-	_ = store.CreateDagRun(&models.DagRun{ID: "run_1", DAGID: "test_dag", Status: models.RunRunning})
-	_ = store.CreateTaskInstance(&models.TaskInstance{
-		ID: "task_1", RunID: "run_1", TaskID: "t1", Status: models.TaskRunning, Attempt: 1,
-	})
-
-	result := cluster.TaskResult{
-		TaskInstanceID: "task_1",
-		Status:         "success",
-		Output:         "all done",
-	}
-	w := postJSON(t, mux, "/api/workers/result", result)
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
-	}
-
-	status, _ := store.GetTaskStatus("run_1", "t1")
-	if status != models.TaskSuccess {
-		t.Errorf("expected success status in DB, got %s", status)
-	}
-}
-
-func TestCoordinator_Result_Failed(t *testing.T) {
-	store := newTestStore(t)
-	coord := cluster.NewCoordinator(store, nil, 30*time.Second, "")
-	mux := coord.Handler()
-
-	_ = store.CreateDagRun(&models.DagRun{ID: "run_1", DAGID: "test_dag", Status: models.RunRunning})
-	_ = store.CreateTaskInstance(&models.TaskInstance{
-		ID: "task_1", RunID: "run_1", TaskID: "t1", Status: models.TaskRunning, Attempt: 1,
-	})
-
-	result := cluster.TaskResult{
-		TaskInstanceID: "task_1",
-		Status:         "failed",
-		Output:         "boom",
-	}
-	w := postJSON(t, mux, "/api/workers/result", result)
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-
-	status, _ := store.GetTaskStatus("run_1", "t1")
-	if status != models.TaskFailed {
-		t.Errorf("expected failed status, got %s", status)
+func TestCoordinator_Results(t *testing.T) {
+	for outcome, want := range map[string]models.TaskStatus{"success": models.TaskSuccess, "failed": models.TaskFailed} {
+		t.Run(outcome, func(t *testing.T) {
+			store, _, _, handler := remoteAttemptFixture(t, 1, 0)
+			if code := postRemoteResult(t, handler, "owner", outcome, false); code != http.StatusOK {
+				t.Fatalf("result HTTP status = %d, want 200", code)
+			}
+			requireAttemptStatus(t, store, want)
+		})
 	}
 }
 
 // ----- log streaming ---------------------------------------------------------
 
 func TestCoordinator_Log_PublishesToBroker(t *testing.T) {
-	store := newTestStore(t)
+	_, _, coord, mux := remoteAttemptFixture(t, 1, 0)
 	broker := logbroker.NewBroker()
-	coord := cluster.NewCoordinator(store, nil, 30*time.Second, "")
 	coord.SetBroker(broker)
-	mux := coord.Handler()
 
-	_ = store.CreateDagRun(&models.DagRun{ID: "run_1", DAGID: "test_dag", Status: models.RunRunning})
-	_ = store.CreateTaskInstance(&models.TaskInstance{
-		ID: "task_1", RunID: "run_1", TaskID: "t1", Status: models.TaskRunning, Attempt: 1,
-	})
-
-	ch, unsub := broker.Subscribe("task_1")
+	ch, unsub := broker.Subscribe("attempt")
 	defer unsub()
 
 	batch := cluster.LogBatch{
-		TaskInstanceID: "task_1",
+		TaskInstanceID: "attempt",
+		WorkerID:       "owner",
 		Lines:          []string{"line one", "line two"},
 	}
 	w := postJSON(t, mux, "/api/workers/log", batch)
@@ -395,6 +355,15 @@ func TestCoordinator_AuthMiddleware_Blocks(t *testing.T) {
 	w := postJSON(t, mux, "/api/workers/register", reg)
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without auth, got %d", w.Code)
+	}
+}
+
+func TestCoordinator_RequiresConfigurationForProtectedWorkerProtocol(t *testing.T) {
+	coord := cluster.NewCoordinator(newTestStore(t), nil, time.Minute, "")
+	coord.RequireWorkerToken()
+	response := postJSON(t, coord.Handler(), "/api/workers/register", cluster.WorkerRegistration{WorkerID: "worker", MaxTasks: 1})
+	if response.Code != http.StatusServiceUnavailable || len(coord.ListWorkers()) != 0 {
+		t.Fatalf("registration status = %d, registered workers = %v", response.Code, coord.ListWorkers())
 	}
 }
 
@@ -516,14 +485,7 @@ func TestCoordinator_PoolStats_CloudWorkersTagged(t *testing.T) {
 	store := newTestStore(t)
 
 	// Wire up a minimal autoscaler with a provisioning instance.
-	cfg := config.AutoscalerConfig{
-		Enabled:         true,
-		MaxCloudWorkers: 5,
-	}
-	as := autoscaler.New(cfg, &stubProvider{}, &stubStatsSource{}, newFakeInstanceStore(), nil)
-
-	// Pre-register a provisioning instance so TryClaimWorker can match.
-	as.ForceAddInstance("docker-cloud01", []string{"default"})
+	as, _ := autoscalerWithProvisioningInstance(t, "docker-cloud01", "default")
 
 	coord := cluster.NewCoordinator(store, nil, 30*time.Second, "")
 	coord.SetAutoscaler(as)
@@ -550,12 +512,7 @@ func TestCoordinator_PoolStats_CloudWorkersTagged(t *testing.T) {
 func TestCoordinator_Register_TagsCloudWorker(t *testing.T) {
 	store := newTestStore(t)
 
-	cfg := config.AutoscalerConfig{
-		Enabled:         true,
-		MaxCloudWorkers: 5,
-	}
-	as := autoscaler.New(cfg, &stubProvider{}, &stubStatsSource{}, newFakeInstanceStore(), nil)
-	as.ForceAddInstance("docker-tag01", []string{"default"})
+	as, _ := autoscalerWithProvisioningInstance(t, "docker-tag01", "default")
 
 	coord := cluster.NewCoordinator(store, nil, 30*time.Second, "")
 	coord.SetAutoscaler(as)
@@ -609,10 +566,7 @@ func TestCoordinator_Register_NoTagWithoutAutoscaler(t *testing.T) {
 func TestCoordinator_Register_PoolMismatchNotTagged(t *testing.T) {
 	store := newTestStore(t)
 
-	cfg := config.AutoscalerConfig{Enabled: true, MaxCloudWorkers: 5}
-	as := autoscaler.New(cfg, &stubProvider{}, &stubStatsSource{}, newFakeInstanceStore(), nil)
-	// Provisioning instance is for "gpu" pool.
-	as.ForceAddInstance("docker-gpu01", []string{"gpu"})
+	as, _ := autoscalerWithProvisioningInstance(t, "docker-gpu01", "gpu")
 
 	coord := cluster.NewCoordinator(store, nil, 30*time.Second, "")
 	coord.SetAutoscaler(as)
@@ -638,49 +592,101 @@ func TestCoordinator_Register_PoolMismatchNotTagged(t *testing.T) {
 // autoscaler (and therefore the fake provider receives a SpinDown call).
 func TestCoordinator_ExpireStaleWorkers_NotifiesAutoscaler(t *testing.T) {
 	store := newTestStore(t)
-
-	fp := &stubProvider{}
-	cfg := config.AutoscalerConfig{Enabled: true, MaxCloudWorkers: 5}
-	as := autoscaler.New(cfg, fp, &stubStatsSource{}, newFakeInstanceStore(), nil)
-	// Pre-seed a running instance so NotifyWorkerOffline can clean it up.
-	as.ForceAddRunningInstance("docker-stale01", "stale-worker-id", []string{"default"})
-
-	coord := cluster.NewCoordinator(store, nil, 10*time.Millisecond, "")
+	as, provider := autoscalerWithProvisioningInstance(t, "stub-stale01", "default")
+	coord := cluster.NewCoordinator(store, nil, 0, "")
 	coord.SetAutoscaler(as)
-
-	// Register the worker and immediately let it go stale.
-	coord.Register(cluster.WorkerRegistration{
-		WorkerID: "stale-worker-id",
-		Pools:    []string{"default"},
-		MaxTasks: 1,
-	})
-
-	// Mark it as cloud-managed manually (since TryClaimWorker won't match a
-	// Running instance).
-	// We re-register via the internal method by directly calling Register
-	// with the worker already known — but we need to set the flag.
-	// Use a short sleep + ExpireStaleWorkers to trigger the notification path.
-	time.Sleep(50 * time.Millisecond)
+	coord.Register(cluster.WorkerRegistration{WorkerID: "stale-worker-id", Pools: []string{"default"}, MaxTasks: 1})
 	coord.ExpireStaleWorkers()
 
-	// SpinDown should have been invoked on the stub provider for the cloud worker.
-	fp.mu.Lock()
-	spunDown := len(fp.spunDown)
-	fp.mu.Unlock()
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	if len(provider.spunDown) != 1 || provider.spunDown[0] != "cloud-stub-stale01" {
+		t.Fatalf("expected the provisioned cloud resource to terminate, got %v", provider.spunDown)
+	}
+	if workers := coord.ListWorkers(); len(workers) != 1 || workers[0].Status != "offline" {
+		t.Fatalf("expected registered worker to be offline, got %v", workers)
+	}
+}
 
-	// The worker is not tagged IsCloudManaged (TryClaimWorker skips Running instances),
-	// so SpinDown count is 0 — this validates the guard condition.
-	// This test primarily verifies no panic occurs and the coord handles the
-	// offline notification gracefully.
-	_ = spunDown
+func TestCoordinator_StaleCloudTeardownDoesNotBlockRegistrationOrStatus(t *testing.T) {
+	store := newTestStore(t)
+	coord := cluster.NewCoordinator(store, nil, 0, "")
+	inst := autoscaler.WorkerInstance{
+		ID: "stub-cloud01", ProviderID: "cloud-id", Pools: []string{"default"},
+		Status: autoscaler.InstanceProvisioning, CreatedAt: time.Now(),
+	}
+	provider := &stubProvider{
+		live: []autoscaler.WorkerInstance{inst}, spinDownStarted: make(chan struct{}), spinDownRelease: make(chan struct{}),
+	}
+	as := startProvisionedAutoscaler(t, provider, coord, inst)
+	coord.SetAutoscaler(as)
+	coord.Register(cluster.WorkerRegistration{WorkerID: "cloud-worker", Pools: []string{"default"}, MaxTasks: 1})
+
+	expired := make(chan struct{})
+	go func() {
+		defer close(expired)
+		coord.ExpireStaleWorkers()
+	}()
+	defer func() {
+		close(provider.spinDownRelease)
+		<-expired
+	}()
+	select {
+	case <-provider.spinDownStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider did not receive a termination request")
+	}
+
+	responsive := make(chan struct{})
+	go func() {
+		defer close(responsive)
+		coord.Register(cluster.WorkerRegistration{WorkerID: "other-worker", Pools: []string{"default"}, MaxTasks: 1})
+		as.Status()
+	}()
+	select {
+	case <-responsive:
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider termination blocked a concurrent registration or status read")
+	}
+}
+
+func autoscalerWithProvisioningInstance(t *testing.T, id, pool string) (*autoscaler.Autoscaler, *stubProvider) {
+	t.Helper()
+	instance := autoscaler.WorkerInstance{
+		ID: id, ProviderID: "cloud-" + id, Pools: []string{pool}, Status: autoscaler.InstanceProvisioning, CreatedAt: time.Now(),
+	}
+	provider := &stubProvider{live: []autoscaler.WorkerInstance{instance}}
+	return startProvisionedAutoscaler(t, provider, &stubStatsSource{}, instance), provider
+}
+
+func startProvisionedAutoscaler(t *testing.T, provider *stubProvider, stats autoscaler.StatsSource, instance autoscaler.WorkerInstance) *autoscaler.Autoscaler {
+	t.Helper()
+	instanceStore := autoscaler.NewStoreAdapter(newTestStore(t))
+	if err := instanceStore.SaveInstance(instance); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.AutoscalerConfig{Enabled: true, MaxCloudWorkers: 5}
+	as := autoscaler.New(cfg, provider, stats, instanceStore, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		as.Run(ctx, time.Hour, "", "")
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+	waitUntil(t, func() bool { return len(as.Status().Instances) == 1 })
+	return as
 }
 
 // ---- Stubs for cluster tests that need autoscaler dependencies --------------
 
 // stubProvider implements autoscaler.CloudProvider without real containers.
 type stubProvider struct {
-	mu       sync.Mutex
-	spunDown []string
+	mu              sync.Mutex
+	spunDown        []string
+	live            []autoscaler.WorkerInstance
+	spinDownStarted chan struct{}
+	spinDownRelease chan struct{}
 }
 
 func (p *stubProvider) Name() string { return "stub" }
@@ -695,7 +701,15 @@ func (p *stubProvider) SpinUp(_ context.Context, req autoscaler.SpinUpRequest) (
 	}, nil
 }
 
-func (p *stubProvider) SpinDown(_ context.Context, providerID string) error {
+func (p *stubProvider) SpinDown(ctx context.Context, providerID string) error {
+	if p.spinDownStarted != nil {
+		close(p.spinDownStarted)
+		select {
+		case <-p.spinDownRelease:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.spunDown = append(p.spunDown, providerID)
@@ -703,7 +717,7 @@ func (p *stubProvider) SpinDown(_ context.Context, providerID string) error {
 }
 
 func (p *stubProvider) List(_ context.Context) ([]autoscaler.WorkerInstance, error) {
-	return nil, nil
+	return p.live, nil
 }
 
 // stubStatsSource implements autoscaler.StatsSource with empty stats.
@@ -716,61 +730,3 @@ func (s *stubStatsSource) PoolStats() map[string]autoscaler.PoolStats {
 }
 
 func (s *stubStatsSource) WorkerActiveTasks(_ string) int { return 0 }
-
-// fakeInstanceStore (cluster test copy) implements autoscaler.InstanceStore.
-type fakeInstanceStore struct {
-	mu        sync.Mutex
-	instances map[string]*autoscaler.WorkerInstance
-}
-
-func newFakeInstanceStore() *fakeInstanceStore {
-	return &fakeInstanceStore{instances: make(map[string]*autoscaler.WorkerInstance)}
-}
-
-func (f *fakeInstanceStore) SaveInstance(inst autoscaler.WorkerInstance) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	cp := inst
-	f.instances[inst.ID] = &cp
-	return nil
-}
-
-func (f *fakeInstanceStore) UpdateInstanceStatus(id string, status autoscaler.InstanceStatus) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if inst, ok := f.instances[id]; ok {
-		inst.Status = status
-	}
-	return nil
-}
-
-func (f *fakeInstanceStore) UpdateInstanceWorkerID(id, workerID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if inst, ok := f.instances[id]; ok {
-		inst.WorkerID = workerID
-	}
-	return nil
-}
-
-func (f *fakeInstanceStore) ListActiveInstances() ([]autoscaler.WorkerInstance, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []autoscaler.WorkerInstance
-	for _, inst := range f.instances {
-		if inst.Status != autoscaler.InstanceTerminated {
-			out = append(out, *inst)
-		}
-	}
-	return out, nil
-}
-
-func (f *fakeInstanceStore) TerminateInstance(id string, terminatedAt time.Time) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if inst, ok := f.instances[id]; ok {
-		inst.Status = autoscaler.InstanceTerminated
-		inst.TerminatedAt = terminatedAt
-	}
-	return nil
-}

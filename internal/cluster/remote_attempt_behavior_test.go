@@ -13,6 +13,11 @@ import (
 
 func remoteAttemptFixture(t *testing.T, attempt int, retries int) (*models.Store, *models.DAGDef, *cluster.Coordinator, http.Handler) {
 	t.Helper()
+	return remoteAttemptFixtureWithTimeout(t, attempt, retries, 30*time.Second)
+}
+
+func remoteAttemptFixtureWithTimeout(t *testing.T, attempt, retries int, timeout time.Duration) (*models.Store, *models.DAGDef, *cluster.Coordinator, http.Handler) {
+	t.Helper()
 
 	store := newTestStore(t)
 	dag := &models.DAGDef{
@@ -26,7 +31,7 @@ func remoteAttemptFixture(t *testing.T, attempt int, retries int) (*models.Store
 	}
 	coord := cluster.NewCoordinator(store, func(id string) (*models.DAGDef, bool) {
 		return dag, id == dag.ID
-	}, 30*time.Second, "")
+	}, timeout, "")
 	coord.Register(cluster.WorkerRegistration{
 		WorkerID: "owner",
 		Pools:    []string{"default"},
@@ -108,11 +113,11 @@ func TestCoordinator_RemoteResultPreservesExplicitStatus(t *testing.T) {
 			want:    models.TaskCancelled,
 		},
 		{
-			name:    "explicit retry remains retryable even when policy is exhausted",
+			name:    "retry outcome honors the exhausted policy",
 			attempt: 2,
 			retries: 0,
 			status:  "up_for_retry",
-			want:    models.TaskUpForRetry,
+			want:    models.TaskFailed,
 		},
 	}
 
@@ -177,6 +182,10 @@ func TestCoordinator_LateRemoteResultDoesNotOverwriteCancellation(t *testing.T) 
 		t.Fatalf("late owned result: got %d, want 200", code)
 	}
 	requireAttemptStatus(t, store, models.TaskCancelled)
+	attempt, err := store.GetTaskInstance("attempt")
+	if err != nil || attempt.Output != "worker output" {
+		t.Fatalf("cancelled attempt output was not preserved: %v, %v", attempt, err)
+	}
 	if got := coord.WorkerActiveTasks("owner"); got != 0 {
 		t.Fatalf("owner active tasks = %d, want 0 after accepted late result", got)
 	}
@@ -213,4 +222,18 @@ func TestCoordinator_ReplayedResultCannotReleaseNewerAssignment(t *testing.T) {
 	if got := coord.WorkerActiveTasks("owner"); got != 1 {
 		t.Fatalf("replayed old result changed newer accounting: active tasks = %d, want 1", got)
 	}
+}
+
+func TestCoordinator_ExpiryRecoversOwnedAttempt(t *testing.T) {
+	store, _, coord, handler := remoteAttemptFixtureWithTimeout(t, 1, 1, 0)
+	coord.ExpireStaleWorkers()
+	requireAttemptStatus(t, store, models.TaskUpForRetry)
+	workers := coord.ListWorkers()
+	if len(workers) != 1 || workers[0].Status != "offline" || workers[0].ActiveTasks != 0 {
+		t.Fatalf("worker after expiry = %v", workers)
+	}
+	if code := postRemoteResult(t, handler, "owner", "success", false); code != http.StatusOK {
+		t.Fatalf("late result HTTP status = %d, want 200", code)
+	}
+	requireAttemptStatus(t, store, models.TaskUpForRetry)
 }

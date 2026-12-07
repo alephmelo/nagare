@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alephmelo/nagare/internal/mapid"
 	"github.com/alephmelo/nagare/internal/models"
 	"github.com/alephmelo/nagare/internal/tasklifecycle"
 )
@@ -84,7 +85,7 @@ func TestMapIdentityParsingPreservesLegitimateIDsAndGenerationOne(t *testing.T) 
 	if got := PublicTaskID("map[7]@g2"); got != "map[7]" {
 		t.Fatalf("PublicTaskID(generation two) = %q", got)
 	}
-	if got := generationTaskID("map[7]", 1); got != "map[7]" {
+	if got := mapid.WithGeneration("map[7]", 1); got != "map[7]" {
 		t.Fatalf("generation-one task ID = %q", got)
 	}
 	task := ProjectTaskInstance(models.TaskInstance{
@@ -460,7 +461,7 @@ func TestMapGenerationTwoIsolatesStorageAndChildRetryBudget(t *testing.T) {
 	if child[0].ID != runID+"_map[0]@g2" || child[0].Status != models.TaskQueued {
 		t.Fatalf("generation-two child = %+v", child[0])
 	}
-	if err := store.UpdateTaskInstanceStatus(child[0].ID, models.TaskUpForRetry); err != nil {
+	if err := setSchedulerTaskState(store, child[0].ID, models.TaskUpForRetry); err != nil {
 		t.Fatalf("mark child retryable: %v", err)
 	}
 	if err := sched.RetryTask(runID, "map[0]"); err != nil {
@@ -525,7 +526,7 @@ func TestMapAggregationRequiresFullCardinalityAndIgnoresObsoleteGeneration(t *te
 			t.Fatalf("PromotePendingTasks: %v", err)
 		}
 		current, _ := store.GetTaskAttempts(runID, "map[0]@g2")
-		if err := store.UpdateTaskInstanceStatus(current[0].ID, models.TaskFailed); err != nil {
+		if err := setSchedulerTaskState(store, current[0].ID, models.TaskFailed); err != nil {
 			t.Fatalf("fail first current child attempt: %v", err)
 		}
 		item := "a"
@@ -590,9 +591,9 @@ func TestCancelMapChildrenLockedTargetsExactGeneration(t *testing.T) {
 		ID: runID + "_map[0]@g2", RunID: runID, TaskID: "map[0]@g2",
 		Status: models.TaskQueued, ItemValue: &currentItem, Attempt: 1,
 	})
-	sched.orchestrate.Lock()
+	unlock := sched.lockRun(runID)
 	durableErr, followupErr := sched.cancelMapChildrenLocked(runID, "map", 2, nil)
-	sched.orchestrate.Unlock()
+	unlock()
 	if err := errors.Join(durableErr, followupErr); err != nil {
 		t.Fatalf("cancelMapChildrenLocked: %v", err)
 	}

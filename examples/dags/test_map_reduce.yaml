@@ -10,7 +10,10 @@ tasks:
   - id: process_file
     type: map
     map_over: get_files
-    command: "echo 'Processing file: {{item}}'; sleep 2; echo 'Done processing {{item}}'"
+    command: |
+      echo "Processing file: $NAGARE_MAP_ITEM"
+      sleep 2
+      echo "Done processing $NAGARE_MAP_ITEM"
   - id: aggregate
     type: command
     command: "echo 'All files processed successfully!'"

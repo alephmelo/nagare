@@ -1,6 +1,6 @@
 id: sample_dag
-description: "A simple bash pipeline to test Nagare"
-schedule: "*/2 * * * *"
+description: "A simple workflow to try Nagare"
+schedule: "workflow_dispatch"
 tasks:
   - id: download_data
     type: command
@@ -8,14 +8,13 @@ tasks:
 
   - id: process_data
     type: command
-    pool: gpu_workers
-    command: "echo 'Processing data on GPU...' && sleep 5 && echo 'Data processed!'"
+    command: "echo 'Processing data...' && sleep 5 && echo 'Data processed!'"
     timeout_seconds: 300
     depends_on:
       - download_data
 
   - id: generate_report
     type: command
-    command: "echo 'Genereting report...' && sleep 1 && echo 'Report done!'"
+    command: "echo 'Generating report...' && sleep 1 && echo 'Report done!'"
     depends_on:
       - process_data

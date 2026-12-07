@@ -13,7 +13,7 @@ type inspectionReader struct {
 	input *models.RunInspectionInputs
 }
 
-func (r inspectionReader) GetRunInspectionInputs(context.Context, string) (*models.RunInspectionInputs, error) {
+func (r inspectionReader) ReadRunInspectionInputs(context.Context, string, bool) (*models.RunInspectionInputs, error) {
 	return r.input, nil
 }
 
@@ -39,7 +39,7 @@ func TestInspectRetainsMappedChildHistoryAcrossParentRetries(t *testing.T) {
 		ID: "dag",
 		Tasks: []models.TaskDef{
 			{ID: "source", Type: "command"},
-			{ID: "map", Type: "map", MapOver: "source", Command: "echo {{item}}"},
+			{ID: "map", Type: "map", MapOver: "source", Command: `echo "$NAGARE_MAP_ITEM"`},
 		},
 	}})
 
@@ -64,7 +64,7 @@ func TestInspectRetainsMappedChildHistoryAcrossParentRetries(t *testing.T) {
 	wantIDs := []string{"run_map[0]", "run_map[0]@g2", "run_map[0]@g2_2"}
 	wantGenerations := []int{1, 2, 2}
 	wantAttempts := []int{1, 1, 2}
-	wantCommands := []string{"echo a", "echo b", "echo b"}
+	wantCommand := `echo "$NAGARE_MAP_ITEM"`
 	for i, want := range wantIDs {
 		if got := child.Attempts[i].ID; got != want {
 			t.Errorf("attempt %d ID = %q, want persisted opaque ID %q", i, got, want)
@@ -87,8 +87,8 @@ func TestInspectRetainsMappedChildHistoryAcrossParentRetries(t *testing.T) {
 		if got := child.Attempts[i].DisplaySequence; got != i+1 {
 			t.Errorf("attempt %d display sequence = %d, want %d", i, got, i+1)
 		}
-		if got := child.Attempts[i].Command; got != wantCommands[i] {
-			t.Errorf("attempt %d command = %q, want %q", i, got, wantCommands[i])
+		if got := child.Attempts[i].Command; got != wantCommand {
+			t.Errorf("attempt %d command = %q, want %q", i, got, wantCommand)
 		}
 	}
 	if child.CurrentAttempt == nil || child.CurrentAttempt.Attempt != 2 {
@@ -97,8 +97,8 @@ func TestInspectRetainsMappedChildHistoryAcrossParentRetries(t *testing.T) {
 	if child.MapOver == nil || *child.MapOver != "source" {
 		t.Fatalf("map_over = %v, want source", child.MapOver)
 	}
-	if child.Command != "echo b" {
-		t.Fatalf("command = %q, want current mapped item substitution", child.Command)
+	if child.Command != wantCommand {
+		t.Fatalf("command = %q, want configured map command", child.Command)
 	}
 	if child.CurrentAttempt.ItemValue == nil || *child.CurrentAttempt.ItemValue != itemB {
 		t.Fatalf("current item value = %v, want %q", child.CurrentAttempt.ItemValue, itemB)

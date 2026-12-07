@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -9,14 +10,11 @@ import (
 
 	"github.com/alephmelo/nagare/internal/logbroker"
 	"github.com/alephmelo/nagare/internal/models"
+	"github.com/alephmelo/nagare/internal/tasklifecycle"
 )
 
 func TestWorkerPoolExecutesLegitimateBracketTaskID(t *testing.T) {
-	store, err := models.NewStore(filepath.Join(t.TempDir(), "bracket-worker.db"))
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
-	defer store.Close()
+	store := newWorkerTestStore(t)
 
 	dag := &models.DAGDef{
 		ID: "bracket-dag",
@@ -48,9 +46,7 @@ func TestWorkerPoolExecutesLegitimateBracketTaskID(t *testing.T) {
 		t.Fatalf("CreateTaskInstance: %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	pool.Start(ctx)
+	startPoolForTest(t, pool)
 	if err := pool.Dispatch(); err != nil {
 		t.Fatalf("Dispatch: %v", err)
 	}
@@ -73,8 +69,7 @@ func TestWorkerPoolExecutesLegitimateBracketTaskID(t *testing.T) {
 }
 
 func TestWorkerPoolExecution(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared")
-	defer store.Close()
+	store := newWorkerTestStore(t)
 
 	dags := make(map[string]*models.DAGDef)
 	dags["test_dag"] = &models.DAGDef{
@@ -108,29 +103,18 @@ func TestWorkerPoolExecution(t *testing.T) {
 		Status: models.TaskQueued,
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	pool.Start(ctx)
+	startPoolForTest(t, pool)
 
 	// Dispatch the task
 	if err := pool.Dispatch(); err != nil {
 		t.Fatalf("Dispatch failed: %v", err)
 	}
 
-	// Give the worker a moment to execute
-	time.Sleep(100 * time.Millisecond)
-
-	// Verify the status changed to Success
-	status, _ := store.GetTaskStatus("run_1", "t1")
-	if status != models.TaskSuccess {
-		t.Errorf("expected task status to be success, got %s", status)
-	}
+	waitForTaskStatus(t, store, "task_1", models.TaskSuccess)
 }
 
 func TestWorkerPoolTriggerDagExecution(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared")
-	defer store.Close()
+	store := newWorkerTestStore(t)
 
 	dags := make(map[string]*models.DAGDef)
 	dags["test_dag"] = &models.DAGDef{
@@ -145,15 +129,13 @@ func TestWorkerPoolTriggerDagExecution(t *testing.T) {
 		return d, ok
 	}
 
-	triggered := false
+	triggered := make(chan string, 1)
 	triggerDAG := func(id string, triggerType string, conf map[string]string) (*models.DagRun, error) {
-		if id == "downstream_dag" {
-			triggered = true
-		}
+		triggered <- id
 		return &models.DagRun{ID: "downstream_run_1", DAGID: id, TriggerType: triggerType}, nil
 	}
 
-	pool := NewPool(store, getDAG, triggerDAG, map[string]int{"default": 1}, logbroker.NewBroker())
+	pool := NewPool(store, getDAG, triggerDAG, map[string]int{"default": 0}, logbroker.NewBroker())
 
 	_ = store.CreateDagRun(&models.DagRun{
 		ID:     "run_1",
@@ -168,30 +150,25 @@ func TestWorkerPoolTriggerDagExecution(t *testing.T) {
 		Status: models.TaskQueued,
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	pool.Start(ctx)
+	startPoolForTest(t, pool)
 
 	if err := pool.Dispatch(); err != nil {
 		t.Fatalf("Dispatch failed: %v", err)
 	}
 
-	time.Sleep(100 * time.Millisecond)
-
-	status, _ := store.GetTaskStatus("run_1", "t1")
-	if status != models.TaskSuccess {
-		t.Errorf("expected task status to be success, got %s", status)
-	}
-
-	if !triggered {
-		t.Errorf("expected downstream_dag to be triggered")
+	waitForTaskStatus(t, store, "task_1", models.TaskSuccess)
+	select {
+	case id := <-triggered:
+		if id != "downstream_dag" {
+			t.Errorf("triggered DAG %q, want downstream_dag", id)
+		}
+	default:
+		t.Fatal("control plane did not trigger the downstream DAG")
 	}
 }
 
 func TestWorkerPoolExecutionEnv(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared")
-	defer store.Close()
+	store := newWorkerTestStore(t)
 
 	dags := make(map[string]*models.DAGDef)
 	dags["test_dag"] = &models.DAGDef{
@@ -231,26 +208,17 @@ func TestWorkerPoolExecutionEnv(t *testing.T) {
 		Status: models.TaskQueued,
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	pool.Start(ctx)
+	startPoolForTest(t, pool)
 
 	if err := pool.Dispatch(); err != nil {
 		t.Fatalf("Dispatch failed: %v", err)
 	}
 
-	time.Sleep(100 * time.Millisecond)
-
-	status, _ := store.GetTaskStatus("run_1", "t1")
-	if status != models.TaskSuccess {
-		t.Errorf("expected task status to be success, got %s", status)
-	}
+	waitForTaskStatus(t, store, "task_1", models.TaskSuccess)
 }
 
 func TestWorkerPoolExecutionTimeout(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared")
-	defer store.Close()
+	store := newWorkerTestStore(t)
 
 	dags := make(map[string]*models.DAGDef)
 	dags["test_dag"] = &models.DAGDef{
@@ -258,7 +226,7 @@ func TestWorkerPoolExecutionTimeout(t *testing.T) {
 		Tasks: []models.TaskDef{
 			{
 				ID:             "t1",
-				Command:        "sleep 2",
+				Command:        "exec sleep 10",
 				TimeoutSeconds: 1,
 			},
 		},
@@ -288,26 +256,17 @@ func TestWorkerPoolExecutionTimeout(t *testing.T) {
 		Status: models.TaskQueued,
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	pool.Start(ctx)
+	startPoolForTest(t, pool)
 
 	if err := pool.Dispatch(); err != nil {
 		t.Fatalf("Dispatch failed: %v", err)
 	}
 
-	time.Sleep(1500 * time.Millisecond)
-
-	status, _ := store.GetTaskStatus("run_1", "t1")
-	if status != models.TaskFailed {
-		t.Errorf("expected task status to be failed, got %s", status)
-	}
+	waitForTaskStatus(t, store, "task_1", models.TaskFailed)
 }
 
 func TestWorkerPoolMultipleQueues(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared")
-	defer store.Close()
+	store := newWorkerTestStore(t)
 
 	dags := make(map[string]*models.DAGDef)
 	dags["test_dag"] = &models.DAGDef{
@@ -360,38 +319,21 @@ func TestWorkerPoolMultipleQueues(t *testing.T) {
 		Status: models.TaskQueued,
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	pool.Start(ctx)
+	startPoolForTest(t, pool)
 
 	if err := pool.Dispatch(); err != nil {
 		t.Fatalf("Dispatch failed: %v", err)
 	}
 
-	time.Sleep(150 * time.Millisecond)
-
-	statusDef, _ := store.GetTaskStatus("run_1", "t_default")
-	if statusDef != models.TaskSuccess {
-		t.Errorf("expected t_default to be success, got %s", statusDef)
-	}
-
-	statusCust, _ := store.GetTaskStatus("run_1", "t_custom")
-	if statusCust != models.TaskSuccess {
-		t.Errorf("expected t_custom to be success, got %s", statusCust)
-	}
-
-	statusMiss, _ := store.GetTaskStatus("run_1", "t_missing")
-	if statusMiss != models.TaskFailed {
-		t.Errorf("expected t_missing to fail due to no pool, got %s", statusMiss)
-	}
+	waitForTaskStatus(t, store, "task_default", models.TaskSuccess)
+	waitForTaskStatus(t, store, "task_custom", models.TaskSuccess)
+	waitForTaskStatus(t, store, "task_missing", models.TaskFailed)
 }
 
 // TestWorkerStreamsOutputToBroker verifies that lines are published to the
 // broker in real time and that the final output is persisted to the DB.
 func TestWorkerStreamsOutputToBroker(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared")
-	defer store.Close()
+	store := newWorkerTestStore(t)
 
 	dags := map[string]*models.DAGDef{
 		"test_dag": {
@@ -419,17 +361,24 @@ func TestWorkerStreamsOutputToBroker(t *testing.T) {
 	ch, unsub := broker.Subscribe("run_s1_t1")
 	defer unsub()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	pool.Start(ctx)
+	startPoolForTest(t, pool)
 
 	if err := pool.Dispatch(); err != nil {
 		t.Fatalf("Dispatch: %v", err)
 	}
 
 	var received []string
-	for line := range ch {
-		received = append(received, line)
+	timeout := time.After(5 * time.Second)
+	for len(received) < 3 {
+		select {
+		case line, ok := <-ch:
+			if !ok {
+				t.Fatalf("stream ended after %d lines", len(received))
+			}
+			received = append(received, line)
+		case <-timeout:
+			t.Fatalf("timed out receiving logs: %v", received)
+		}
 	}
 
 	if len(received) != 3 {
@@ -437,8 +386,7 @@ func TestWorkerStreamsOutputToBroker(t *testing.T) {
 	}
 
 	// DB should contain the full concatenated output after completion.
-	time.Sleep(50 * time.Millisecond)
-	inst, _ := store.GetTaskInstance("run_s1_t1")
+	inst := waitForTaskStatus(t, store, "run_s1_t1", models.TaskSuccess)
 	if !strings.Contains(inst.Output, "line1") || !strings.Contains(inst.Output, "line3") {
 		t.Errorf("expected DB output to contain all lines, got: %q", inst.Output)
 	}
@@ -447,15 +395,14 @@ func TestWorkerStreamsOutputToBroker(t *testing.T) {
 // TestWorkerKillPreservesPartialOutput verifies that killing a running task
 // saves whatever output was produced before the kill.
 func TestWorkerKillPreservesPartialOutput(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared")
-	defer store.Close()
+	store := newWorkerTestStore(t)
 
 	dags := map[string]*models.DAGDef{
 		"test_dag": {
 			ID: "test_dag",
 			Tasks: []models.TaskDef{
 				// Print a line, then sleep so we have time to kill it.
-				{ID: "t1", Command: "echo partial_output; sleep 10"},
+				{ID: "t1", Command: "echo partial_output; exec sleep 10"},
 			},
 		},
 	}
@@ -477,9 +424,7 @@ func TestWorkerKillPreservesPartialOutput(t *testing.T) {
 	ch, unsub := broker.Subscribe("run_k1_t1")
 	defer unsub()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	pool.Start(ctx)
+	startPoolForTest(t, pool)
 
 	if err := pool.Dispatch(); err != nil {
 		t.Fatalf("Dispatch: %v", err)
@@ -497,7 +442,7 @@ func TestWorkerKillPreservesPartialOutput(t *testing.T) {
 	}
 
 	// Wait for the worker goroutine to finish the kill path and persist output.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		inst, err := store.GetTaskInstance("run_k1_t1")
 		if err == nil && inst.Status == models.TaskCancelled && strings.Contains(inst.Output, "partial_output") {
@@ -512,5 +457,102 @@ func TestWorkerKillPreservesPartialOutput(t *testing.T) {
 	}
 	if !strings.Contains(inst.Output, "partial_output") {
 		t.Errorf("expected partial output to be saved after kill, got: %q", inst.Output)
+	}
+}
+
+func TestWorkerPreservesOutputWhenDurableCancellationWinsBeforeStop(t *testing.T) {
+	store := newWorkerTestStore(t)
+	allowExit := filepath.Join(t.TempDir(), "exit")
+	dag := &models.DAGDef{ID: "test_dag", Tasks: []models.TaskDef{{
+		ID: "task", Env: map[string]string{"ALLOW_EXIT": allowExit},
+		Command: `printf 'ready\n'; while ! test -f "$ALLOW_EXIT"; do sleep 0.02; done; printf 'finished\n'`,
+	}}}
+	createWorkerBehaviorAttempt(t, store, "attempt")
+	broker := logbroker.NewBroker()
+	pool := NewPool(store, func(id string) (*models.DAGDef, bool) { return dag, id == dag.ID }, nil, map[string]int{"default": 1}, broker)
+	lines, unsubscribe := broker.Subscribe("attempt")
+	defer unsubscribe()
+	startPoolForTest(t, pool)
+	if err := pool.Dispatch(); err != nil {
+		t.Fatal(err)
+	}
+	timeout := time.After(5 * time.Second)
+	select {
+	case line := <-lines:
+		if line != "ready" {
+			t.Fatalf("first output line = %q", line)
+		}
+	case <-timeout:
+		t.Fatal("task did not start")
+	}
+	if disposition, err := tasklifecycle.New(store).CancelAttempt("attempt", time.Now()); err != nil || disposition != tasklifecycle.Applied {
+		t.Fatalf("durable cancellation = %v, %v", disposition, err)
+	}
+	// Allow command completion before the scheduler's executor stop callback.
+	if err := os.WriteFile(allowExit, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case _, ok := <-lines:
+			if ok {
+				continue
+			}
+			attempt := waitForTaskStatus(t, store, "attempt", models.TaskCancelled)
+			if attempt.Output != "ready\nfinished\n" {
+				t.Fatalf("cancelled task output = %q", attempt.Output)
+			}
+			return
+		case <-timeout:
+			t.Fatal("task did not finish")
+		}
+	}
+}
+
+func newWorkerTestStore(t *testing.T) *models.Store {
+	t.Helper()
+	store, err := models.NewStore(filepath.Join(t.TempDir(), "worker.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return store
+}
+
+func startPoolForTest(t *testing.T, pool *Pool) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	pool.Start(ctx)
+	t.Cleanup(func() {
+		cancel()
+		if err := pool.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func waitForTaskStatus(t *testing.T, store *models.Store, id string, want models.TaskStatus) *models.TaskInstance {
+	t.Helper()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		attempt, err := store.GetTaskInstance(id)
+		if err != nil {
+			t.Fatalf("read task %s: %v", id, err)
+		}
+		if attempt.Status == want {
+			return attempt
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatalf("task %s = %s, want %s", id, attempt.Status, want)
+		}
 	}
 }

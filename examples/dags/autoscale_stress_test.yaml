@@ -5,7 +5,7 @@ description: >
   the autoscaler to spin up cloud workers automatically.
 
   Run this DAG manually from the dashboard (workflow_dispatch) or via:
-    curl -X POST http://localhost:8080/api/dags/autoscale_stress_test/trigger
+    nagare trigger autoscale_stress_test
 
   Watch the autoscaler log lines and the /api/autoscaler/status endpoint to
   see workers appear and disappear.
@@ -21,7 +21,7 @@ autoscaler:
 tasks:
   # -------------------------------------------------------------------------
   # Fan-out: 8 slow jobs submitted to the 'default' pool simultaneously.
-  # With scale_up_threshold: 3, the autoscaler should spin up workers after
+  # With scale_up_threshold: 2, the autoscaler should spin up workers after
   # the first scheduler tick following the trigger.
   # -------------------------------------------------------------------------
   - id: slow_job
@@ -30,9 +30,9 @@ tasks:
     # Each task sleeps for 45 seconds, keeping the queue deep long enough for
     # the autoscaler to notice and act.  Adjust sleep time to taste.
     command: |
-      echo "[$(date '+%H:%M:%S')] slow_job item={{item}} starting on $(hostname)"
+      echo "[$(date '+%H:%M:%S')] slow_job item=$NAGARE_MAP_ITEM starting on $(hostname)"
       sleep 45
-      echo "[$(date '+%H:%M:%S')] slow_job item={{item}} done"
+      echo "[$(date '+%H:%M:%S')] slow_job item=$NAGARE_MAP_ITEM done"
     with_items:
       - "batch_1"
       - "batch_2"

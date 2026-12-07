@@ -17,6 +17,9 @@ func TestRetryCurrentTaskAttemptPendingCreatesAndReplaysPendingSuccessor(t *test
 		}
 	})
 	now := time.Date(2026, time.July, 26, 20, 0, 0, 0, time.UTC)
+	if err := store.CreateDagRun(&DagRun{ID: "run-1", DAGID: "dag-1", Status: RunRunning, ExecDate: now, CreatedAt: now}); err != nil {
+		t.Fatalf("CreateDagRun: %v", err)
+	}
 	if err := store.CreateTaskInstance(&TaskInstance{
 		ID: "failed", RunID: "run-1", TaskID: "task-1",
 		Status: TaskFailed, Attempt: 1, CreatedAt: now, UpdatedAt: now,

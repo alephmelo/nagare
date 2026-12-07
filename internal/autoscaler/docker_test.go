@@ -27,6 +27,7 @@ type fakeContainer struct {
 	id     string
 	image  string
 	cmd    []string
+	env    []string
 	labels map[string]string
 	alive  bool
 }
@@ -35,13 +36,13 @@ func newFakeDockerClient() *fakeDockerClient {
 	return &fakeDockerClient{containers: make(map[string]fakeContainer)}
 }
 
-func (f *fakeDockerClient) ContainerCreate(ctx context.Context, image string, cmd []string, labels map[string]string, network string) (string, error) {
+func (f *fakeDockerClient) ContainerCreate(ctx context.Context, image string, cmd, env []string, labels map[string]string, network string) (string, error) {
 	if f.spinUpErr != nil {
 		return "", f.spinUpErr
 	}
 	f.nextID++
 	id := strings.Repeat("a", 12) // deterministic-enough fake ID
-	f.containers[id] = fakeContainer{id: id, image: image, cmd: cmd, labels: labels, alive: true}
+	f.containers[id] = fakeContainer{id: id, image: image, cmd: cmd, env: env, labels: labels, alive: true}
 	return id, nil
 }
 
@@ -162,8 +163,8 @@ func TestDockerProvider_SpinUp_InjectsCorrectCommand(t *testing.T) {
 		if !strings.Contains(cmdStr, "--pools gpu_workers,default") {
 			t.Errorf("command missing --pools: %q", cmdStr)
 		}
-		if !strings.Contains(cmdStr, "--token tok123") {
-			t.Errorf("command missing --token: %q", cmdStr)
+		if strings.Contains(cmdStr, "tok123") || len(c.env) != 1 || c.env[0] != "NAGARE_WORKER_TOKEN=tok123" {
+			t.Errorf("worker token should be passed through its environment, got command %q and env %v", cmdStr, c.env)
 		}
 	}
 }

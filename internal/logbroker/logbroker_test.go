@@ -136,26 +136,35 @@ func TestConcurrentPublish(t *testing.T) {
 	}
 }
 
-func TestCleanup(t *testing.T) {
+func TestCleanupRemovesHistoryAndClosesSubscribers(t *testing.T) {
 	b := NewBroker()
 
 	b.Publish("task_1", "some output")
-	b.Close("task_1")
-	b.Cleanup("task_1")
-
-	// After cleanup, subscribing returns a channel that is immediately closed
-	// (no history, task is gone)
 	ch, unsub := b.Subscribe("task_1")
 	defer unsub()
-
-	select {
-	case _, ok := <-ch:
-		if ok {
-			t.Error("expected immediately closed channel after cleanup")
-		}
-	case <-time.After(100 * time.Millisecond):
-		t.Error("channel was not closed after cleanup")
+	assertLine(t, ch, "some output")
+	b.Cleanup("task_1")
+	if _, ok := <-ch; ok {
+		t.Fatal("cleanup left subscriber open")
 	}
+	if len(b.tasks) != 0 {
+		t.Fatalf("broker retained %d task histories", len(b.tasks))
+	}
+}
+
+func TestSlowSubscriberDoesNotBlockPublisherAndHistoryStaysBounded(t *testing.T) {
+	b := NewBroker()
+	_, unsubscribe := b.Subscribe("chatty")
+	defer unsubscribe()
+	for i := 0; i < maxHistoryLines+1000; i++ {
+		b.Publish("chatty", "one line")
+	}
+	history, done := b.Subscribe("chatty")
+	defer done()
+	if len(history) != maxHistoryLines {
+		t.Fatalf("late subscriber received %d buffered lines, want %d", len(history), maxHistoryLines)
+	}
+	b.Close("chatty")
 }
 
 // assertLine reads one value from ch with a timeout and asserts it equals want.

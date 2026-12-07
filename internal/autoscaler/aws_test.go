@@ -285,8 +285,7 @@ func TestAWSProvider_BuildUserData_ContainsCommand(t *testing.T) {
 		"http://10.0.0.1:8080",
 		"--pools",
 		"default,gpu_workers",
-		"--token",
-		"tok123",
+		"export NAGARE_WORKER_TOKEN='tok123'",
 	}
 	for _, want := range checks {
 		if !strings.Contains(ud, want) {
@@ -298,6 +297,7 @@ func TestAWSProvider_BuildUserData_ContainsCommand(t *testing.T) {
 func TestAWSProvider_BuildUserData_IncludesDownloadWhenURLSet(t *testing.T) {
 	cfg := minimalAWSCfg()
 	cfg.NagareDownloadURL = "https://example.com/nagare"
+	cfg.NagareDownloadSHA256 = strings.Repeat("a", 64)
 	p := newAWSProviderWithClient(cfg, newFakeEC2Client())
 
 	ud := p.buildUserData(SpinUpRequest{MasterAddr: "http://host:8080", Pools: []string{"default"}})
@@ -306,6 +306,9 @@ func TestAWSProvider_BuildUserData_IncludesDownloadWhenURLSet(t *testing.T) {
 	}
 	if !strings.Contains(ud, "https://example.com/nagare") {
 		t.Errorf("expected download URL in user-data:\n%s", ud)
+	}
+	if !strings.Contains(ud, cfg.NagareDownloadSHA256) || !strings.Contains(ud, "sha256sum --check --status") {
+		t.Error("expected bootstrap to verify the configured digest")
 	}
 }
 

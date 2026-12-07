@@ -1,6 +1,6 @@
 id: master_trigger_dag
 description: "A DAG that triggers another downstream DAG (sample_dag)"
-schedule: "0 * * * *" # Runs every hour
+schedule: "workflow_dispatch"
 tasks:
   - id: prepare_trigger
     type: command

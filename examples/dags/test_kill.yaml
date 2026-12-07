@@ -1,7 +1,7 @@
 id: test_kill
-schedule: "@yearly"
+schedule: "workflow_dispatch"
 description: Long running DAG to test kill functionality
 tasks:
   - id: sleep_step
-    type: bash
+    type: command
     command: "echo 'Starting long sleep...'; sleep 60; echo 'Done!'"

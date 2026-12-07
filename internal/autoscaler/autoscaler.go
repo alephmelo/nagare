@@ -2,8 +2,11 @@ package autoscaler
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"log"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -123,7 +126,7 @@ func NewProvider(cfg config.AutoscalerConfig) (CloudProvider, error) {
 //
 // Call Run in a goroutine from main.go.
 func (a *Autoscaler) Run(ctx context.Context, tickInterval time.Duration, masterAddr, token string) {
-	if !a.cfg.Enabled {
+	if !a.cfg.Enabled || a.provider == nil {
 		log.Println("Autoscaler: disabled — no cloud workers will be provisioned")
 		return
 	}
@@ -148,10 +151,9 @@ func (a *Autoscaler) Run(ctx context.Context, tickInterval time.Duration, master
 	}
 }
 
-// tick is the core scaling decision loop.  It is exported for testing but
-// callers should normally use Run.
+// tick is the core scaling decision loop.
 func (a *Autoscaler) tick(ctx context.Context, masterAddr, token string) {
-	if !a.cfg.Enabled {
+	if !a.cfg.Enabled || a.provider == nil {
 		return
 	}
 
@@ -208,168 +210,171 @@ func (a *Autoscaler) effectiveScaleParams() (threshold, maxWorkers int) {
 // the threshold, subject to the global cap and per-pool cooldown.
 func (a *Autoscaler) evaluateScaleUp(ctx context.Context, poolStats map[string]PoolStats, masterAddr, token string) {
 	threshold, maxWorkers := a.effectiveScaleParams()
-
-	a.mu.RLock()
-	cloudCount := len(a.instances)
-	a.mu.RUnlock()
-
+	providerName := a.provider.Name()
+	cooldown := time.Duration(a.cfg.CooldownSecs) * time.Second
 	for pool, stats := range poolStats {
-		if stats.QueuedTasks <= threshold {
+		if stats.QueuedTasks <= threshold || ctx.Err() != nil {
 			continue
 		}
 
-		if cloudCount >= maxWorkers {
-			log.Printf("Autoscaler: pool %s needs workers but cloud cap (%d) reached", pool, maxWorkers)
+		now := time.Now()
+		a.mu.Lock()
+		if len(a.instances) >= maxWorkers || now.Sub(a.lastScaleUp[pool]) < cooldown {
+			a.mu.Unlock()
 			continue
 		}
-
-		// Per-pool cooldown check.
-		a.mu.RLock()
-		lastUp, hasLastUp := a.lastScaleUp[pool]
-		a.mu.RUnlock()
-		if hasLastUp && time.Since(lastUp) < time.Duration(a.cfg.CooldownSecs)*time.Second {
-			log.Printf("Autoscaler: pool %s in cooldown (%.0fs remaining)",
-				pool, (time.Duration(a.cfg.CooldownSecs)*time.Second - time.Since(lastUp)).Seconds())
-			continue
+		instanceID := generateInstanceID(providerName)
+		placeholder := &WorkerInstance{
+			ID: instanceID, Pools: []string{pool}, Status: InstanceProvisioning, CreatedAt: now,
 		}
-
-		instanceID := generateInstanceID(a.provider.Name())
-		req := SpinUpRequest{
-			InstanceID: instanceID,
-			Pools:      []string{pool},
-			MasterAddr: masterAddr,
-			Token:      token,
-			NeedsGPU:   stats.NeedsGPU,
-		}
+		// Reserve capacity and publish the placeholder before booting the
+		// worker, which can register before SpinUp returns.
+		a.instances[instanceID] = placeholder
+		a.lastScaleUp[pool] = now
+		a.mu.Unlock()
 
 		log.Printf("Autoscaler: scaling up pool %s (queued=%d, threshold=%d) → instance %s",
 			pool, stats.QueuedTasks, threshold, instanceID)
-
-		// Pre-register the placeholder instance BEFORE calling SpinUp so that
-		// TryClaimWorker can find it the moment the container boots and sends
-		// its registration POST to the master.  Without this, a fast-starting
-		// container races against SpinUp returning and ends up unmatched.
-		placeholder := WorkerInstance{
-			ID:        instanceID,
-			Pools:     req.Pools,
-			Status:    InstanceProvisioning,
-			CreatedAt: time.Now(),
+		req := SpinUpRequest{
+			InstanceID: instanceID, Pools: []string{pool}, MasterAddr: masterAddr, Token: token, NeedsGPU: stats.NeedsGPU,
 		}
-		a.mu.Lock()
-		a.instances[instanceID] = &placeholder
-		a.lastScaleUp[pool] = time.Now()
-		cloudCount++
-		a.mu.Unlock()
-
 		inst, err := a.provider.SpinUp(ctx, req)
 		if err != nil {
 			log.Printf("Autoscaler: SpinUp failed for pool %s: %v", pool, err)
-			// Roll back the placeholder so it doesn't permanently block the cap.
 			a.mu.Lock()
 			delete(a.instances, instanceID)
-			cloudCount--
 			a.mu.Unlock()
 			continue
 		}
 
-		// Update the placeholder with the real provider ID returned by SpinUp.
+		// Merge any registration into the provider response and persist it
+		// before releasing the lock. A later registration sees the saved row.
 		a.mu.Lock()
-		if p, ok := a.instances[instanceID]; ok {
-			p.ProviderID = inst.ProviderID
+		placeholder.ProviderID = inst.ProviderID
+		placeholder.InstanceType = inst.InstanceType
+		placeholder.Region = inst.Region
+		placeholder.CostPerHour = inst.CostPerHour
+		if err := a.instanceStore.SaveInstance(*placeholder); err != nil {
+			log.Printf("Autoscaler: warning: failed to persist instance %s: %v", instanceID, err)
 		}
 		a.mu.Unlock()
+	}
+}
 
-		// Persist to the database for crash recovery.
-		if err := a.instanceStore.SaveInstance(inst); err != nil {
-			log.Printf("Autoscaler: warning: failed to persist instance %s: %v", inst.ID, err)
+// evaluateScaleDown decides from snapshots, then reserves a termination before
+// calling out to a provider. Neither coordinator calls nor provider I/O run
+// under the autoscaler's instance lock.
+func (a *Autoscaler) evaluateScaleDown(ctx context.Context, poolStats map[string]PoolStats) {
+	const provisioningTimeout = 5 * time.Minute
+	now := time.Now()
+	idleThreshold := time.Duration(a.cfg.ScaleDownIdleMins) * time.Minute
+	for _, inst := range a.instanceSnapshot() {
+		if ctx.Err() != nil {
+			return
+		}
+		switch inst.Status {
+		case InstanceProvisioning:
+			if inst.ProviderID != "" && now.Sub(inst.CreatedAt) >= provisioningTimeout {
+				a.terminateInstance(ctx, inst, false)
+			}
+		case InstanceRunning:
+			busy := false
+			for _, pool := range inst.Pools {
+				if poolStats[pool].QueuedTasks > 0 {
+					busy = true
+					break
+				}
+			}
+			if !busy && inst.WorkerID != "" {
+				busy = a.statsSource.WorkerActiveTasks(inst.WorkerID) > 0
+			}
+			if a.updateIdleTime(inst.ID, busy, now, idleThreshold) {
+				a.terminateInstance(ctx, inst, true)
+			}
 		}
 	}
 }
 
-// evaluateScaleDown terminates cloud workers that have been idle long enough.
-func (a *Autoscaler) evaluateScaleDown(ctx context.Context, poolStats map[string]PoolStats) {
-	idleThreshold := time.Duration(a.cfg.ScaleDownIdleMins) * time.Minute
+func (a *Autoscaler) instanceSnapshot() []WorkerInstance {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	instances := make([]WorkerInstance, 0, len(a.instances))
+	for _, inst := range a.instances {
+		copy := *inst
+		copy.Pools = slices.Clone(inst.Pools)
+		instances = append(instances, copy)
+	}
+	return instances
+}
 
+func (a *Autoscaler) updateIdleTime(id string, busy bool, now time.Time, threshold time.Duration) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-
-	// Provisioning timeout: if an instance has been in provisioning state for
-	// too long without a worker claiming it, the container likely failed to
-	// start or connect.  Terminate it so it doesn't block the cloud cap.
-	const provisioningTimeout = 5 * time.Minute
-
-	for id, inst := range a.instances {
-		if inst.Status == InstanceProvisioning {
-			if time.Since(inst.CreatedAt) > provisioningTimeout {
-				log.Printf("Autoscaler: instance %s stuck in provisioning for %s — terminating",
-					id, time.Since(inst.CreatedAt).Round(time.Second))
-				if inst.ProviderID != "" {
-					if err := a.provider.SpinDown(ctx, inst.ProviderID); err != nil {
-						log.Printf("Autoscaler: SpinDown failed for stuck instance %s: %v", id, err)
-					}
-				}
-				if err := a.instanceStore.TerminateInstance(id, time.Now()); err != nil {
-					log.Printf("Autoscaler: warning: failed to terminate stuck instance %s: %v", id, err)
-				}
-				delete(a.instances, id)
-				delete(a.idleSince, id)
-			}
-			// Either way, don't try to idle-down a provisioning instance.
-			continue
-		}
-		if inst.Status != InstanceRunning {
-			continue
-		}
-
-		// Check if any of the pools this worker serves have queued work.
-		workerHasWork := false
-		for _, pool := range inst.Pools {
-			if s, ok := poolStats[pool]; ok && s.QueuedTasks > 0 {
-				workerHasWork = true
-				break
-			}
-		}
-
-		// Also skip scale-down if the worker is still executing tasks.
-		if !workerHasWork && inst.WorkerID != "" {
-			if a.statsSource.WorkerActiveTasks(inst.WorkerID) > 0 {
-				workerHasWork = true
-			}
-		}
-
-		if workerHasWork {
-			// Worker is needed — reset idle timer.
-			delete(a.idleSince, id)
-			continue
-		}
-
-		// Worker has no queued work.
-		if _, seen := a.idleSince[id]; !seen {
-			a.idleSince[id] = time.Now()
-		}
-
-		if time.Since(a.idleSince[id]) < idleThreshold {
-			continue
-		}
-
-		log.Printf("Autoscaler: scaling down idle instance %s (provider=%s, idle=%s)",
-			id, inst.ProviderID, time.Since(a.idleSince[id]).Round(time.Second))
-
-		if err := a.provider.SpinDown(ctx, inst.ProviderID); err != nil {
-			// SpinDown can fail when the container was already removed externally
-			// (e.g. manual "docker rm -f").  In that case the resource is already
-			// gone, so we still clean up our local state rather than leaving a
-			// stale entry in a.instances forever.
-			log.Printf("Autoscaler: SpinDown failed for instance %s (treating as already gone): %v", id, err)
-		}
-
-		now := time.Now()
-		if err := a.instanceStore.TerminateInstance(id, now); err != nil {
-			log.Printf("Autoscaler: warning: failed to mark instance %s terminated: %v", id, err)
-		}
-
-		delete(a.instances, id)
+	inst := a.instances[id]
+	if inst == nil || inst.Status != InstanceRunning || inst.ProviderID == "" {
+		return false
+	}
+	if busy {
 		delete(a.idleSince, id)
+		return false
+	}
+	idleSince, seen := a.idleSince[id]
+	if !seen {
+		idleSince = now
+		a.idleSince[id] = now
+	}
+	return now.Sub(idleSince) >= threshold
+}
+
+// idleWorkerDrainer is implemented when the stats source also controls remote
+// dispatch. It closes the race between observing an idle worker and admitting
+// new work while remote teardown is in flight.
+type idleWorkerDrainer interface {
+	TryDrainWorker(id string) (finish func(terminated bool), ok bool)
+}
+
+func (a *Autoscaler) terminateInstance(ctx context.Context, observed WorkerInstance, drainIdleWorker bool) {
+	a.mu.Lock()
+	inst := a.instances[observed.ID]
+	if inst == nil || inst.Status != observed.Status || inst.WorkerID != observed.WorkerID ||
+		inst.ProviderID != observed.ProviderID || inst.ProviderID == "" || inst.Status == InstanceDraining || a.provider == nil {
+		a.mu.Unlock()
+		return
+	}
+	inst.Status = InstanceDraining
+	a.mu.Unlock()
+
+	terminated := false
+	defer func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if terminated {
+			delete(a.instances, observed.ID)
+			delete(a.idleSince, observed.ID)
+		} else {
+			inst.Status = observed.Status
+			delete(a.idleSince, observed.ID)
+		}
+	}()
+
+	if drainer, ok := a.statsSource.(idleWorkerDrainer); ok && drainIdleWorker && observed.WorkerID != "" {
+		finish, reserved := drainer.TryDrainWorker(observed.WorkerID)
+		if !reserved {
+			return
+		}
+		defer func() { finish(terminated) }()
+	}
+
+	log.Printf("Autoscaler: terminating instance %s (provider=%s)", observed.ID, observed.ProviderID)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := a.provider.SpinDown(ctx, observed.ProviderID); err != nil {
+		log.Printf("Autoscaler: SpinDown failed for instance %s: %v", observed.ID, err)
+		return
+	}
+	terminated = true
+	if err := a.instanceStore.TerminateInstance(observed.ID, time.Now()); err != nil {
+		log.Printf("Autoscaler: warning: failed to mark instance %s terminated: %v", observed.ID, err)
 	}
 }
 
@@ -404,14 +409,7 @@ func (a *Autoscaler) TryClaimWorker(nagareWorkerID string, pools []string) (inst
 		// Check if any of the instance's pools overlap with the worker's pools.
 		for _, p := range inst.Pools {
 			if _, match := poolSet[p]; match {
-				inst.Status = InstanceRunning
-				inst.WorkerID = nagareWorkerID
-				if err := a.instanceStore.UpdateInstanceStatus(id, InstanceRunning); err != nil {
-					log.Printf("Autoscaler: warning: failed to update status for %s: %v", id, err)
-				}
-				if err := a.instanceStore.UpdateInstanceWorkerID(id, nagareWorkerID); err != nil {
-					log.Printf("Autoscaler: warning: failed to update worker ID for %s: %v", id, err)
-				}
+				a.markInstanceRunning(inst, nagareWorkerID)
 				return id, true
 			}
 		}
@@ -440,60 +438,47 @@ func (a *Autoscaler) NotifyWorkerOnline(instanceID, nagareWorkerID string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	inst, ok := a.instances[instanceID]
-	if !ok {
-		return
-	}
-
-	inst.Status = InstanceRunning
-	inst.WorkerID = nagareWorkerID
-
-	if err := a.instanceStore.UpdateInstanceStatus(instanceID, InstanceRunning); err != nil {
-		log.Printf("Autoscaler: warning: failed to update status for %s: %v", instanceID, err)
-	}
-	if err := a.instanceStore.UpdateInstanceWorkerID(instanceID, nagareWorkerID); err != nil {
-		log.Printf("Autoscaler: warning: failed to update worker ID for %s: %v", instanceID, err)
+	inst := a.instances[instanceID]
+	if inst != nil && inst.Status != InstanceDraining {
+		a.markInstanceRunning(inst, nagareWorkerID)
 	}
 }
 
-// NotifyWorkerOffline is called by the Coordinator's stale-worker expiry
-// logic when a cloud-provisioned worker stops sending heartbeats.  The
-// autoscaler terminates the underlying cloud resource so it does not leak.
-func (a *Autoscaler) NotifyWorkerOffline(instanceID string) {
-	a.mu.Lock()
-	inst, ok := a.instances[instanceID]
-	if !ok {
-		a.mu.Unlock()
+func (a *Autoscaler) markInstanceRunning(inst *WorkerInstance, workerID string) {
+	inst.Status = InstanceRunning
+	inst.WorkerID = workerID
+	if inst.ProviderID == "" {
+		// SpinUp has not returned yet. It will save this complete state.
 		return
 	}
-	providerID := inst.ProviderID
-	delete(a.instances, instanceID)
-	delete(a.idleSince, instanceID)
-	a.mu.Unlock()
-
-	log.Printf("Autoscaler: cloud worker %s went offline — terminating provider resource %s", instanceID, providerID)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	if err := a.provider.SpinDown(ctx, providerID); err != nil {
-		log.Printf("Autoscaler: SpinDown on offline worker failed: %v", err)
+	if err := a.instanceStore.SaveInstance(*inst); err != nil {
+		log.Printf("Autoscaler: warning: failed to persist registration for %s: %v", inst.ID, err)
 	}
-	if err := a.instanceStore.TerminateInstance(instanceID, time.Now()); err != nil {
-		log.Printf("Autoscaler: warning: failed to mark offline instance %s terminated: %v", instanceID, err)
+}
+
+// NotifyWorkerOffline terminates a cloud resource whose worker went offline.
+func (a *Autoscaler) NotifyWorkerOffline(instanceID string) {
+	a.NotifyWorkerOfflineContext(context.Background(), instanceID)
+}
+
+// NotifyWorkerOfflineContext propagates cancellation of the expiry loop to its
+// provider call.
+func (a *Autoscaler) NotifyWorkerOfflineContext(ctx context.Context, instanceID string) {
+	a.mu.RLock()
+	inst := a.instances[instanceID]
+	if inst == nil {
+		a.mu.RUnlock()
+		return
 	}
+	observed := *inst
+	a.mu.RUnlock()
+	a.terminateInstance(ctx, observed, false)
 }
 
 // Status returns a point-in-time snapshot of the autoscaler's state.
 // Safe to call concurrently.
 func (a *Autoscaler) Status() StatusSnapshot {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-
-	instances := make([]WorkerInstance, 0, len(a.instances))
-	for _, inst := range a.instances {
-		instances = append(instances, *inst)
-	}
+	instances := a.instanceSnapshot()
 
 	providerName := a.cfg.Provider
 	if a.provider != nil {
@@ -517,7 +502,7 @@ func (a *Autoscaler) Status() StatusSnapshot {
 	return StatusSnapshot{
 		Enabled:         a.cfg.Enabled,
 		Provider:        providerName,
-		CloudWorkers:    len(a.instances),
+		CloudWorkers:    len(instances),
 		MaxCloudWorkers: a.cfg.MaxCloudWorkers,
 		Pools:           a.statsSource.PoolStats(),
 		Instances:       instances,
@@ -590,11 +575,7 @@ func (a *Autoscaler) reconcile(ctx context.Context) {
 	}
 }
 
-// generateInstanceID returns a short unique identifier for a new cloud
-// instance.  Format: "<provider>-<6-char-hex-timestamp>".
+// generateInstanceID returns a random identifier in the provider namespace.
 func generateInstanceID(provider string) string {
-	// Use nanosecond timestamp encoded as hex for a collision-resistant suffix
-	// without importing crypto/rand (keeps it fast and testable).
-	suffix := fmt.Sprintf("%06x", time.Now().UnixNano()&0xFFFFFF)
-	return fmt.Sprintf("%s-%s", provider, suffix)
+	return provider + "-" + strings.ToLower(rand.Text())
 }

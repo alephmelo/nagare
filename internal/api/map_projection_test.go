@@ -33,7 +33,7 @@ tasks:
   - id: map
     type: map
     map_over: source
-    command: echo {{item}}
+    command: echo "$NAGARE_MAP_ITEM"
   - id: publish@g2
     type: command
     command: echo publish
@@ -119,7 +119,7 @@ func assertProjectedTaskList(t *testing.T, server *Server, runID string) {
 	t.Helper()
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/runs/"+runID+"/tasks", nil)
-	server.handleGetRunTasks(recorder, request)
+	server.routes(nil).ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
 	}
@@ -158,7 +158,7 @@ func assertProjectedAttempts(t *testing.T, server *Server, runID string) {
 	t.Helper()
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/runs/"+runID+"/tasks/map[0]/attempts", nil)
-	server.handleGetTaskAttempts(recorder, request)
+	server.routes(nil).ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
 	}
@@ -184,7 +184,7 @@ func assertProjectedLogs(t *testing.T, server *Server, runID string) {
 	} {
 		recorder := httptest.NewRecorder()
 		request := httptest.NewRequest(http.MethodGet, "/api/runs/"+runID+"/tasks/"+test.instanceID+"/logs", nil)
-		server.handleTaskLogs(recorder, request)
+		server.routes(nil).ServeHTTP(recorder, request)
 		if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), test.output) ||
 			strings.Contains(recorder.Body.String(), "obsolete") {
 			t.Fatalf("instance %s: status = %d, body = %q", test.instanceID, recorder.Code, recorder.Body.String())
@@ -196,7 +196,7 @@ func assertProjectedMetrics(t *testing.T, server *Server, runID string) {
 	t.Helper()
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/metrics/tasks/"+runID+"_map[0]_2", nil)
-	server.handleGetTaskMetrics(recorder, request)
+	server.routes(nil).ServeHTTP(recorder, request)
 	var metric models.TaskMetrics
 	if err := json.Unmarshal(recorder.Body.Bytes(), &metric); err != nil {
 		t.Fatalf("decode task metric: %v", err)
@@ -207,7 +207,7 @@ func assertProjectedMetrics(t *testing.T, server *Server, runID string) {
 
 	recorder = httptest.NewRecorder()
 	request = httptest.NewRequest(http.MethodGet, "/api/metrics/runs/"+runID, nil)
-	server.handleGetRunMetrics(recorder, request)
+	server.routes(nil).ServeHTTP(recorder, request)
 	var metrics []models.TaskMetrics
 	if err := json.Unmarshal(recorder.Body.Bytes(), &metrics); err != nil {
 		t.Fatalf("decode run metrics: %v", err)
@@ -218,7 +218,7 @@ func assertProjectedMetrics(t *testing.T, server *Server, runID string) {
 
 	recorder = httptest.NewRecorder()
 	request = httptest.NewRequest(http.MethodGet, "/api/metrics/timeseries?dag_id=map_api&since=24h", nil)
-	server.handleGetMetricsTimeSeries(recorder, request)
+	server.routes(nil).ServeHTTP(recorder, request)
 	var series []models.TimeSeriesPoint
 	if err := json.Unmarshal(recorder.Body.Bytes(), &series); err != nil {
 		t.Fatalf("decode time series: %v", err)

@@ -26,12 +26,10 @@ type localAttempt struct {
 
 	// gate totally orders cancellation with starting an executor or admitting a
 	// trigger. It also protects the two cancellation callbacks.
-	gate        sync.Mutex
-	cancelled   bool
-	ctxCancel   context.CancelFunc
-	execCancel  func()
-	output      strings.Builder
-	outputSaved bool
+	gate       sync.Mutex
+	cancelled  bool
+	ctxCancel  context.CancelFunc
+	execCancel func()
 }
 
 type queuedAttempt struct {
@@ -46,15 +44,21 @@ const (
 
 // Pool manages groups of worker goroutines across different task queues.
 type Pool struct {
-	store       *models.Store
-	lifecycle   attemptLifecycle
-	getDAG      func(string) (*models.DAGDef, bool)
-	triggerDAG  func(string, string, map[string]string) (*models.DagRun, error)
-	broker      *logbroker.Broker
-	taskQueues  map[string]chan queuedAttempt
-	admissions  map[string]chan struct{}
-	workerSizes map[string]int
-	wg          sync.WaitGroup
+	store            *models.Store
+	lifecycle        attemptLifecycle
+	getDAG           func(string) (*models.DAGDef, bool)
+	triggerDAG       func(string, string, map[string]string) (*models.DagRun, error)
+	guardedTrigger   func(attemptID, dagID string) (*models.DagRun, error)
+	broker           *logbroker.Broker
+	taskQueues       map[string]chan queuedAttempt
+	admissions       map[string]chan struct{}
+	workerSizes      map[string]int
+	wg               sync.WaitGroup
+	triggerQueue     chan queuedAttempt
+	triggerAdmission chan struct{}
+	remotePools      bool
+	localEnvNames    []string
+	notifyDispatch   func()
 
 	rmu      sync.Mutex
 	attempts map[string]*localAttempt
@@ -75,9 +79,11 @@ func NewPool(store *models.Store, getDAG func(string) (*models.DAGDef, bool), tr
 func NewPoolWithLifecycle(store *models.Store, lifecycle *tasklifecycle.Lifecycle, getDAG func(string) (*models.DAGDef, bool), triggerDAG func(string, string, map[string]string) (*models.DagRun, error), sizes map[string]int, broker *logbroker.Broker) *Pool {
 	queues := make(map[string]chan queuedAttempt)
 	admissions := make(map[string]chan struct{})
+	workerSizes := make(map[string]int, len(sizes))
 	for name, size := range sizes {
-		if size < 1 {
-			size = 1
+		workerSizes[name] = size
+		if size <= 0 {
+			continue
 		}
 		queues[name] = make(chan queuedAttempt, size)
 		admissions[name] = make(chan struct{}, size)
@@ -85,8 +91,33 @@ func NewPoolWithLifecycle(store *models.Store, lifecycle *tasklifecycle.Lifecycl
 	return &Pool{
 		store: store, lifecycle: lifecycle, getDAG: getDAG,
 		triggerDAG: triggerDAG, broker: broker, taskQueues: queues,
-		admissions: admissions, workerSizes: sizes, attempts: make(map[string]*localAttempt),
+		admissions: admissions, workerSizes: workerSizes, attempts: make(map[string]*localAttempt),
+		triggerQueue: make(chan queuedAttempt, 1), triggerAdmission: make(chan struct{}, 1),
 	}
+}
+
+// EnableRemotePools leaves tasks in unconfigured local pools available for
+// remote workers. Configure the pool before starting dispatch.
+func (p *Pool) EnableRemotePools() {
+	p.remotePools = true
+}
+
+// SetLocalEnvAllowlist extends the base environment of local shell executors.
+// Configure the pool before starting dispatch.
+func (p *Pool) SetLocalEnvAllowlist(names []string) {
+	p.localEnvNames = append([]string(nil), names...)
+}
+
+// SetDispatchNotifier sets the wakeup callback for a newly available slot.
+// Configure the pool before starting dispatch.
+func (p *Pool) SetDispatchNotifier(notify func()) {
+	p.notifyDispatch = notify
+}
+
+// SetGuardedTrigger delegates child-run admission to the scheduler's
+// orchestration lock. Configure the pool before starting dispatch.
+func (p *Pool) SetGuardedTrigger(trigger func(attemptID, dagID string) (*models.DagRun, error)) {
+	p.guardedTrigger = trigger
 }
 
 func (p *Pool) Start(ctx context.Context) {
@@ -94,10 +125,12 @@ func (p *Pool) Start(ctx context.Context) {
 	for poolName, size := range p.workerSizes {
 		for i := 0; i < size; i++ {
 			p.wg.Add(1)
-			go p.worker(ctx, workerID, poolName)
+			go p.worker(ctx, workerID, poolName, p.taskQueues[poolName])
 			workerID++
 		}
 	}
+	p.wg.Add(1)
+	go p.worker(ctx, workerID, "control-plane", p.triggerQueue)
 }
 
 // Dispatch reserves local capacity before making the authoritative claim.
@@ -113,17 +146,26 @@ func (p *Pool) Dispatch() error {
 	if err != nil {
 		return err
 	}
+	type runState struct {
+		run *models.DagRun
+		err error
+	}
+	runs := make(map[string]runState)
 	for _, ti := range queued {
-		run, err := p.store.GetDagRun(ti.RunID)
-		if err != nil {
-			if err := p.claimAndFail(ti, err.Error()); err != nil {
+		state, loaded := runs[ti.RunID]
+		if !loaded {
+			state.run, state.err = p.store.GetDagRunState(ti.RunID)
+			runs[ti.RunID] = state
+		}
+		if state.err != nil {
+			if err := p.claimAndFail(ti, state.err.Error()); err != nil {
 				return err
 			}
 			continue
 		}
-		dag, ok := p.getDAG(run.DAGID)
+		dag, ok := p.getDAG(state.run.DAGID)
 		if !ok {
-			if err := p.claimAndFail(ti, fmt.Sprintf("DAG %q not found", run.DAGID)); err != nil {
+			if err := p.claimAndFail(ti, fmt.Sprintf("DAG %q not found", state.run.DAGID)); err != nil {
 				return err
 			}
 			continue
@@ -139,8 +181,17 @@ func (p *Pool) Dispatch() error {
 		if poolName == "" {
 			poolName = "default"
 		}
-		admission, exists := p.admissions[poolName]
-		if !exists {
+		admission := p.admissions[poolName]
+		queue := p.taskQueues[poolName]
+		if taskDef.Type == "trigger_dag" {
+			admission = p.triggerAdmission
+			queue = p.triggerQueue
+			poolName = "control-plane"
+		}
+		if admission == nil {
+			if _, configured := p.workerSizes[poolName]; configured || p.remotePools {
+				continue
+			}
 			if err := p.claimAndFail(ti, fmt.Sprintf("Target pool '%s' does not exist", poolName)); err != nil {
 				return err
 			}
@@ -170,7 +221,7 @@ func (p *Pool) Dispatch() error {
 		p.attempts[ti.ID] = control
 		p.rmu.Unlock()
 		// The admission token makes this send non-blocking by construction.
-		p.taskQueues[poolName] <- queuedAttempt{ti: ti, control: control}
+		queue <- queuedAttempt{ti: ti, control: control}
 		log.Printf("Dispatched task %s to pool %s", ti.ID, poolName)
 	}
 	return nil
@@ -188,9 +239,8 @@ func (p *Pool) claimAndFail(ti models.TaskInstance, output string) error {
 	return err
 }
 
-func (p *Pool) worker(ctx context.Context, id int, poolName string) {
+func (p *Pool) worker(ctx context.Context, id int, poolName string, queue chan queuedAttempt) {
 	defer p.wg.Done()
-	queue := p.taskQueues[poolName]
 	for {
 		select {
 		case work := <-queue:
@@ -275,17 +325,30 @@ func (p *Pool) executeTask(ctx context.Context, work queuedAttempt, workerID int
 		return
 	}
 	if taskDef != nil && taskDef.Type == "trigger_dag" {
-		// Keep the gate across the irreversible side effect. KillTask either
-		// commits first (and prevents it), or commits after this admission.
-		triggeredRun, triggerErr := p.triggerDAG(taskDef.DagID, "triggered", nil)
-		control.gate.Unlock()
+		var triggeredRun *models.DagRun
+		var triggerErr error
+		switch {
+		case p.guardedTrigger != nil:
+			control.gate.Unlock()
+			triggeredRun, triggerErr = p.guardedTrigger(ti.ID, taskDef.DagID)
+		case p.triggerDAG != nil:
+			// The legacy callback relies on the local gate for admission.
+			triggeredRun, triggerErr = p.triggerDAG(taskDef.DagID, "triggered", nil)
+			control.gate.Unlock()
+		default:
+			control.gate.Unlock()
+			triggerErr = errors.New("DAG triggering is unavailable")
+		}
 		result := RunResult{}
 		if triggerErr != nil {
 			result.Output = fmt.Sprintf("Failed to trigger DAG %s: %v", taskDef.DagID, triggerErr)
 			p.completeAttempt(control, ti, run.DAGID, result, false, taskDef.Retries, workerID)
-		} else {
+		} else if triggeredRun != nil {
 			result.Output = fmt.Sprintf("Successfully triggered DAG run: %s", triggeredRun.ID)
 			p.completeAttempt(control, ti, run.DAGID, result, true, taskDef.Retries, workerID)
+		} else {
+			result.Output = fmt.Sprintf("Triggering DAG %s returned no run", taskDef.DagID)
+			p.completeAttempt(control, ti, run.DAGID, result, false, taskDef.Retries, workerID)
 		}
 		return
 	}
@@ -304,15 +367,18 @@ func (p *Pool) executeTask(ctx context.Context, work queuedAttempt, workerID int
 		return
 	}
 	if assignment.Command == "" {
-		p.completeAttempt(control, ti, run.DAGID, RunResult{}, false, assignment.Retries, workerID)
+		p.completeAttempt(control, ti, run.DAGID, RunResult{Output: "No command configured for task"}, false, assignment.Retries, workerID)
 		return
 	}
-	result, runErr := NewExecutor(assignment).Run(execCtx, assignment,
+	executor := NewExecutor(assignment)
+	if local, ok := executor.(*LocalExecutor); ok {
+		local.hostEnvNames = p.localEnvNames
+	}
+	result, runErr := executor.Run(execCtx, assignment,
 		func(line string) {
-			p.broker.Publish(ti.ID, line)
-			control.gate.Lock()
-			control.output.WriteString(line + "\n")
-			control.gate.Unlock()
+			if p.broker != nil {
+				p.broker.Publish(ti.ID, line)
+			}
 		},
 		func(cancelFn func()) {
 			control.gate.Lock()
@@ -323,18 +389,31 @@ func (p *Pool) executeTask(ctx context.Context, work queuedAttempt, workerID int
 				cancelFn()
 			}
 		})
-	if runErr != nil && strings.TrimSpace(result.Output) == "" {
-		result.Output = runErr.Error()
+	if ctx.Err() != nil {
+		control.gate.Lock()
+		if !control.cancelled {
+			disposition, err := p.cancelAttemptDuringShutdown(ti, time.Now())
+			if err != nil {
+				releaseLocal = false
+				control.gate.Unlock()
+				p.recordError(fmt.Errorf("cancel task attempt %q during shutdown: %w", ti.ID, err))
+				return
+			}
+			control.cancelled = disposition == tasklifecycle.Applied || disposition == tasklifecycle.AlreadyApplied
+		}
+		control.gate.Unlock()
 	}
-	if result.TimedOut {
-		result.Output = fmt.Sprintf("Task timed out after %d seconds\nOutput: %s", assignment.TimeoutSecs, result.Output)
-	}
+	result.Output = FormatExecutionOutput(result, runErr, assignment.TimeoutSecs)
 	p.completeAttempt(control, ti, run.DAGID, result, runErr == nil, assignment.Retries, workerID)
 }
 
 func (p *Pool) completeAttempt(control *localAttempt, ti models.TaskInstance, dagID string, result RunResult, succeeded bool, retries int, workerID int) {
 	control.gate.Lock()
 	defer control.gate.Unlock()
+	if control.cancelled {
+		p.saveCancelledOutput(ti.ID, result.Output)
+		return
+	}
 	p.completeWithRetries(ti, dagID, result, succeeded, retries, workerID)
 }
 
@@ -347,16 +426,19 @@ func (p *Pool) completeWithRetries(ti models.TaskInstance, dagID string, result 
 		p.recordError(err)
 		return
 	}
+	if disposition == tasklifecycle.AlreadyApplied {
+		p.saveCancelledOutput(ti.ID, result.Output)
+	}
 	if disposition != tasklifecycle.Applied {
 		return
 	}
 	p.persistMetrics(ti, dagID, result)
-	if succeeded {
-		log.Printf("Worker %d: Task %s SUCCESS\nOutput: %s", workerID, ti.ID, result.Output)
-	} else if result.TimedOut {
-		log.Printf("Worker %d: Task %s TIMEOUT: %s", workerID, ti.ID, result.Output)
-	} else {
-		log.Printf("Worker %d: Task %s FAILED\nOutput: %s", workerID, ti.ID, result.Output)
+	log.Printf("Worker %d: task %s completed (success=%t, timed_out=%t)", workerID, ti.ID, succeeded, result.TimedOut)
+}
+
+func (p *Pool) saveCancelledOutput(id, output string) {
+	if err := SaveCancelledOutput(p.store, id, output); err != nil {
+		p.recordError(fmt.Errorf("save output for cancelled task %q: %w", id, err))
 	}
 }
 
@@ -389,7 +471,6 @@ func (p *Pool) KillTask(taskInstanceID string) error {
 	disposition, err := p.cancelAttempt(*ti, time.Now())
 	if err != nil {
 		control.gate.Unlock()
-		p.cleanupBroker(taskInstanceID)
 		return err
 	}
 	if disposition == tasklifecycle.Applied || disposition == tasklifecycle.AlreadyApplied {
@@ -400,19 +481,8 @@ func (p *Pool) KillTask(taskInstanceID string) error {
 		if control.execCancel != nil {
 			control.execCancel()
 		}
-		// Cancellation is authoritative, while output is a non-terminal stream.
-		// Persist the captured prefix only after cancellation is durable.
-		if output := control.output.String(); output != "" && !control.outputSaved {
-			if appendErr := p.store.AppendTaskOutput(taskInstanceID, output); appendErr != nil {
-				control.gate.Unlock()
-				p.cleanupBroker(taskInstanceID)
-				return appendErr
-			}
-			control.outputSaved = true
-		}
 	}
 	control.gate.Unlock()
-	p.cleanupBroker(taskInstanceID)
 	return nil
 }
 
@@ -447,9 +517,15 @@ func (p *Pool) finishLocal(control *localAttempt) {
 	delete(p.attempts, control.ti.ID)
 	p.rmu.Unlock()
 	<-control.admission
+	if p.notifyDispatch != nil {
+		p.notifyDispatch()
+	}
 }
 
 func (p *Pool) cleanupBroker(id string) {
+	if p.broker == nil {
+		return
+	}
 	p.broker.Close(id)
 	p.broker.Cleanup(id)
 }
@@ -470,12 +546,14 @@ func (p *Pool) recordError(err error) {
 func (p *Pool) completeLifecycle(input tasklifecycle.Completion) (tasklifecycle.Disposition, error) {
 	var disposition tasklifecycle.Disposition
 	var err error
-	for i := 0; i < 6; i++ {
+	for attempt := 0; attempt < lifecyclePersistenceAttempts; attempt++ {
 		disposition, err = p.lifecycle.Complete(input)
-		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "locked") {
+		if err == nil || !isTransientPersistenceError(err) {
 			return disposition, err
 		}
-		time.Sleep(10 * time.Millisecond)
+		if attempt+1 < lifecyclePersistenceAttempts {
+			time.Sleep(lifecyclePersistenceBackoff)
+		}
 	}
 	return disposition, err
 }

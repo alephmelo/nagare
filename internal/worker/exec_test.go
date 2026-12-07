@@ -42,7 +42,7 @@ func TestRunCommand_Failure(t *testing.T) {
 func TestRunCommand_Timeout(t *testing.T) {
 	ctx := context.Background()
 	start := time.Now()
-	result, err := RunCommand(ctx, "sleep 10", nil, 1, nil, nil)
+	result, err := RunCommand(ctx, "exec sleep 10", nil, 1, nil, nil)
 	elapsed := time.Since(start)
 
 	if err == nil {
@@ -80,7 +80,7 @@ func TestRunCommand_ContextCancel(t *testing.T) {
 	}()
 
 	start := time.Now()
-	_, err := RunCommand(ctx, "sleep 10", nil, 0, nil, nil)
+	_, err := RunCommand(ctx, "exec sleep 10", nil, 0, nil, nil)
 	elapsed := time.Since(start)
 
 	if err == nil {
@@ -233,24 +233,37 @@ func TestPrepareTaskAssignment(t *testing.T) {
 	}
 }
 
-// TestPrepareTaskAssignment_ItemTemplate verifies {{item}} substitution for map tasks.
-func TestPrepareTaskAssignment_ItemTemplate(t *testing.T) {
-	itemVal := "file.csv"
-	run := &models.DagRun{ID: "r1", DAGID: "d1"}
+func TestMappedTaskReceivesItemAndOnlyAllowedHostEnvironment(t *testing.T) {
+	t.Setenv("NAGARE_API_KEY", "test-key")
+	t.Setenv("SWARM_HOME", "/tmp/swarm-test")
+	itemVal := "reports/daily status.csv"
+	run := &models.DagRun{ID: "r1", DAGID: "d1", Conf: map[string]string{"NAGARE_MAP_ITEM": "override"}}
 	ti := models.TaskInstance{TaskID: "t1", ItemValue: &itemVal}
 	dag := &models.DAGDef{
 		ID: "d1",
-		Tasks: []models.TaskDef{
-			{ID: "t1", Command: "process {{item}}"},
-		},
+		Tasks: []models.TaskDef{{
+			ID: "t1", Command: `printf '%s|%s|%s' "$NAGARE_MAP_ITEM" "$SWARM_HOME" "${NAGARE_API_KEY:-missing}"`,
+		}},
 	}
-
 	assignment, err := PrepareTaskAssignment(run, ti, dag)
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("PrepareTaskAssignment: %v", err)
 	}
-	if assignment.Command != "process file.csv" {
-		t.Errorf("expected 'process file.csv', got %q", assignment.Command)
+	if assignment.Command != dag.Tasks[0].Command {
+		t.Fatal("task assignment changed the command")
+	}
+	for _, entry := range assignment.Env {
+		if strings.HasPrefix(entry, "NAGARE_API_KEY=") || strings.HasPrefix(entry, "SWARM_HOME=") || strings.HasPrefix(entry, "PATH=") {
+			t.Errorf("task assignment contains host configuration: %q", strings.SplitN(entry, "=", 2)[0])
+		}
+	}
+	executor := &LocalExecutor{hostEnvNames: []string{"SWARM_HOME", "NAGARE_API_KEY"}}
+	result, err := executor.Run(context.Background(), assignment, nil, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got, want := strings.TrimSpace(result.Output), itemVal+"|/tmp/swarm-test|missing"; got != want {
+		t.Errorf("output = %q, want %q", got, want)
 	}
 }
 
@@ -263,5 +276,20 @@ func TestPrepareTaskAssignment_MissingTask(t *testing.T) {
 	_, err := PrepareTaskAssignment(run, ti, dag)
 	if err == nil {
 		t.Fatal("expected error for missing task, got nil")
+	}
+}
+
+func TestReadTaskOutputDrainsLongLinesWithinInlineLimit(t *testing.T) {
+	input := strings.Repeat("a", MaxTaskOutputBytes+100) + "\nfinished\n"
+	var lastLine string
+	output, err := readTaskOutput(strings.NewReader(input), func(line string) { lastLine = line })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(output) > MaxTaskOutputBytes || !strings.HasSuffix(output, outputTruncationNotice) {
+		t.Errorf("inline output size = %d, expected bounded and marked as truncated", len(output))
+	}
+	if lastLine != "finished" {
+		t.Errorf("last streamed line = %q, want finished", lastLine)
 	}
 }

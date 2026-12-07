@@ -8,7 +8,7 @@ import (
 
 // WorkerRegistration is sent by remote workers on startup and as a heartbeat.
 type WorkerRegistration struct {
-	WorkerID string   `json:"worker_id"` // UUID generated at worker startup
+	WorkerID string   `json:"worker_id"` // Unique ID generated at worker startup
 	Pools    []string `json:"pools"`     // Pool names this worker serves
 	Hostname string   `json:"hostname"`  // OS hostname for display
 	MaxTasks int      `json:"max_tasks"` // Concurrent task capacity
@@ -36,6 +36,8 @@ type WorkerInfo struct {
 	// CloudInstanceID is the Nagare-internal autoscaler instance ID
 	// (e.g. "docker-a3f1b2") when IsCloudManaged is true.  Empty otherwise.
 	CloudInstanceID string `json:"cloud_instance_id,omitempty"`
+
+	generation uint64 // Changes when the coordinator takes the worker offline.
 }
 
 // PollRequest is sent by a worker when asking for a task to execute.
@@ -69,6 +71,7 @@ type TaskResult struct {
 // LogBatch is sent by workers to stream log lines back to the master in real time.
 type LogBatch struct {
 	TaskInstanceID string   `json:"task_instance_id"`
+	WorkerID       string   `json:"worker_id"`
 	Lines          []string `json:"lines"`
 }
 
