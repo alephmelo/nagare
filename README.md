@@ -1,44 +1,46 @@
 # Nagare (流れ)
 
-Nagare (Japanese for "flow" or "stream") is a hyper-lean, minimal, single-binary DAG orchestrator and workflow engine. 
+Nagare (Japanese for "flow" or "stream") is a single-binary DAG orchestrator and workflow engine.
 
-It is designed as a lightweight alternative to heavy data pipeline tools like Apache Airflow. It requires zero external dependencies (no Postgres, no Redis, no Python virtual environments) and is built for rapid, robust pipeline deployments.
+SQLite stores workflow state locally. Nagare runs command tasks on the host or in Docker and supports native cron schedules, remote workers, and a web dashboard.
 
 ## Features
-- **YAML DAG Definitions**: Workflows are defined as simple data arrays in `.yaml` files. No need to write complex code to define a pipeline.
-- **Embedded State Machine**: Uses SQLite natively out-of-the-box for robust, local state tracking of DAG Runs and Task Instances.
-- **Cron Scheduling**: Native evaluation of cron schedules to trigger DAGs exactly when they are needed.
-- **Topological Execution**: Evaluates parent/child task dependencies natively (e.g. `process_data` waits for `download_data` to finish).
-- **Environment Variables**: Inject environment variables securely into command executions using the `env` YAML block.
-- **Task Timeouts**: Prevent runaway scripts by enforcing local task execution limits via `timeout_seconds: <int>` property in the YAML definition.
-- **Catchup / Backfill**: Control whether missed schedule intervals should be skipped or executed using the `catchup` boolean in your DAG definition.
-- **Process Management**: Gracefully terminate stuck or runaway DAG runs and individual task instances directly from the UI or via API endpoints.
-- **Dynamic Map Tasks**: Fan-out workflows dynamically using standard output JSON arrays (`type: map`), natively supporting the Unix philosophy.
-- **Worker Pools (Queues)**: Throttle and route specific tasks (e.g. ML inference) to dedicated worker pools via `pool: <queue_name>` and standard global allocations (`nagare.yaml`).
-- **Container Executor**: Sandbox any task inside a Docker image with a single `image:` field. Supports per-step CPU/memory limits, GPU passthrough, and volume bind-mounts — opt-in, fully backward compatible.
-- **Observability Dashboard**: Built-in metrics collection for every task execution — duration, peak memory, and CPU usage — stored in SQLite and surfaced as interactive charts on the `/metrics` dashboard page.
-- **Single Binary Web UI**: The entire Next.js + Mantine dashboard is compiled into static files and embedded directly into the Go binary (`//go:embed all:web/out`). Drop the executable onto a server, and you get a production-ready engine + dashboard on port `8080` instantly.
+
+- YAML workflows with cron schedules, dependency ordering, and dynamic fan-out.
+- SQLite persistence for run, attempt, and execution metrics.
+- Local and remote worker pools with task timeouts and cancellation.
+- Docker tasks with resource limits, GPU passthrough, and volume mounts.
+- An embedded dashboard for run status, live logs, and metrics.
 
 ---
 
 ## Quick Start
 
 ### 1. Download and Run
-Download the latest pre-compiled binary for your OS and architecture from the releases page (or build it yourself via `go build -o nagare .`). 
+Download a [release binary](https://github.com/alephmelo/nagare/releases) for your operating system and architecture. Run it from a working directory where Nagare can create its database and DAG directory.
 
-Make it executable and run the engine:
 ```bash
 chmod +x nagare
 ./nagare
 ```
+
+To build the release-style binary from source, install the frontend dependencies and build both components.
+
+```bash
+(cd web && npm ci)
+make build
+```
+
+For an API-only binary, run `CGO_ENABLED=1 go build -o nagare .`. Both builds can run remote workers. See the [autoscaler guide](docs/autoscaler.md#docker-provider) for the worker image.
+
 On boot, Nagare will automatically:
 - Create the `nagare.db` SQLite database if it doesn't exist.
 - Provision the schema.
 - Create a `dags/` folder if it doesn't exist.
-- Start the cron scheduler, launch the worker pool, and boot the embedded Web UI on `http://localhost:8080`.
+- Start the master API, scheduler, and local workers on `http://localhost:8080`. Binaries built with the dashboard serve it at the same address.
 
 ### 2. Create your first DAG
-Drop a YAML file into the `dags/` folder. Nagare watches this folder and will automatically load new DAG definitions.
+Put a YAML file in `dags/`. Nagare picks up new or updated DAG definitions on its periodic reload. Use `--dags examples/dags` to try the separate [example workflows](examples/dags/), which use manual triggers.
 
 Create `dags/hello.yaml`:
 ```yaml
@@ -56,29 +58,30 @@ tasks:
     depends_on:
       - t1
 ```
-The scheduler evaluates schedules every 5 seconds. Once the cron condition is met, Nagare queues `t1`, waits for it to succeed, and then queues `t2`.
+The scheduler checks cron schedules every 5 seconds. When the rule matches, Nagare queues `t1`. Its completion wakes the scheduler so it can queue `t2` promptly.
 
 ### 3. Environment Variables
-You can inject environment variables into your command tasks securely using the `env` block.
+Set per-task environment variables through `env`. Nagare also provides `NAGARE_EXECUTION_DATE` and `NAGARE_SCHEDULED_TIME`.
+
 ```yaml
 id: env_test
-description: "A pipeline with env vars"
-schedule: "workflow_dispatch"
+schedule: workflow_dispatch
 tasks:
-  - id: t1
+  - id: print_region
     type: command
     env:
-      DB_HOST: "localhost"
-      DB_PASS: "secret"
-    command: "python run_migration.py"
+      REGION: eu-central-1
+    command: 'printf "%s\n" "$REGION"'
 ```
+
+Local command tasks inherit `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, and `TZ` when present. Add other approved host variables to `local_task_env` in `nagare.yaml`, such as `local_task_env: [MY_TOOL_CACHE]`. Names prefixed with `NAGARE_` and `AWS_` stay out of host inheritance. Remote assignments and containers receive scoped task variables and execution metadata.
 
 ### 4. Managing Execution
 If a step takes too long or you need to cancel a DAG run:
 - Navigate to the **Dashboard** (`http://localhost:8080`) to see active runs.
 - Click the stop icon next to any `RUNNING` workflow to kill the entire run.
 - Click the Run ID to view individual step logs.
-- Click the stop icon next to any `RUNNING` step to kill that specific task.
+- Click a running step’s stop icon to cancel it. A run that transitions to cancelled also stops its remaining active tasks.
 
 ### 5. Dynamic Map Tasks
 Nagare allows you to dynamically fan-out a pipeline using the standard output of a previous task. If a task outputs a JSON array of strings, you can iterate over it using a `type: map` task.
@@ -95,24 +98,26 @@ tasks:
   - id: process_file
     type: map
     map_over: get_files
-    command: "python process.py {{item}}"
+    command: |
+      printf 'Processing %s\n' "$NAGARE_MAP_ITEM"
 ```
-When `get_files` completes, Nagare will dynamically spin up `process_file[0]` and `process_file[1]`, interpolating `{{item}}` in the command. The downstream tasks will naturally wait for all mapped task instances to finish.
+Nagare passes each item in `NAGARE_MAP_ITEM` and leaves the command text unchanged. This works for dynamic map tasks and `with_items` lists. Migrate existing `{{item}}` templates to quoted shell expansions. Downstream tasks wait for the mapped group. Dynamic maps are bounded by `max_map_items` in `nagare.yaml`.
 
-### 6. Zero-Config Webhooks
-Because Nagare embeds its own web server, DAGs can define ad-hoc webhook endpoints directly in the YAML using the `trigger` block. When a network request hits the endpoint, Nagare parses the JSON payload using `jq` syntax and injects the extracted fields directly into the shell environment of your tasks.
+### 6. Signed Webhooks
+
+A DAG can receive a webhook under `/api/webhooks/`. Set the named signing secret in the master environment and configure the sender with the same secret. Nagare verifies an HMAC-SHA256 signature over the raw body before applying the jq expressions in `extract_payload`. The default signature header is `X-Hub-Signature-256` in the format `sha256=<hex digest>`. The request body limit is 1 MiB.
 
 ```yaml
 id: webhook_demo
-description: "A DAG triggered by a webhook"
-schedule: "workflow_dispatch"
+schedule: workflow_dispatch
 trigger:
   type: webhook
-  path: "/api/webhooks/github"
-  method: "POST"
+  path: /api/webhooks/github
+  method: POST
+  secret_env: NAGARE_WEBHOOK_GITHUB_SECRET
   extract_payload:
-    COMMIT_AUTHOR: ".pusher.name"
-    COMMIT_HASH: ".head_commit.id"
+    COMMIT_AUTHOR: .pusher.name
+    COMMIT_HASH: .head_commit.id
 tasks:
   - id: print_payload
     type: command
@@ -121,45 +126,34 @@ tasks:
       echo "Commit: $COMMIT_HASH"
 ```
 
+The [example webhook DAG](examples/dags/webhook_example.yaml) can be copied into an explicitly configured DAG directory.
+
 ### 7. Distributed Workers
 Nagare can scale horizontally by running the same binary as a **worker-only node** that connects to a master over HTTP. No external broker or coordination service is needed.
 
-#### Running a master node
-The default `./nagare` command already acts as a master. It accepts remote worker connections on the same port (`8080`) as the web UI. No extra flags are needed for a basic setup.
+Configure the same `NAGARE_WORKER_TOKEN` on the master and each remote worker. The `--token` flag overrides that environment variable. The standard master starts with `./nagare`. On each worker, supply the master address and pool names.
 
-To lock down the cluster with a shared secret:
 ```bash
-./nagare --token mysecret
+./nagare --worker --join https://nagare.example.com --pools gpu,cpu
 ```
 
-#### Connecting a remote worker
-On any machine that can reach the master:
-```bash
-./nagare --worker --join http://master-host:8080
-```
+Workers register on startup and again when the master loses their registration. They fill available slots in a burst, poll every 2 seconds when idle, send heartbeats every 10 seconds, and check running tasks for cancellation every 5 seconds. The master expires workers after 60 seconds of silence and applies the DAG attempt’s retry policy to work those workers owned.
 
-With a token and custom pool:
-```bash
-./nagare --worker --join http://master-host:8080 --token mysecret --pools gpu,cpu
-```
+#### Master and worker flags
 
-#### All CLI flags
 | Flag | Default | Description |
 |---|---|---|
-| `--worker` | false | Run in worker-only mode |
-| `--join` | — | Master address (required in worker mode) |
+| `--worker` | `false` | Run in worker mode |
+| `--join` | — | Master address for worker mode |
 | `--pools` | `default` | Comma-separated pool names this worker serves |
-| `--token` | — | Shared secret (`Authorization: Bearer`) |
-| `--port` | `:8080` | Listen address for the master API |
+| `--token` | `NAGARE_WORKER_TOKEN` | Shared Bearer credential for worker protocol requests |
+| `--port` | `:8080` | Master API listen address |
+| `--master-addr` | Local master address | Address provisioned workers use to join |
 | `--db` | `nagare.db` | SQLite database path |
 | `--dags` | `dags` | Directory containing DAG definitions |
-
-#### How it works
-- Workers **register** with the master on startup, then **poll** for work every 2 seconds (pull model — no inbound firewall rules needed on workers).
-- Workers send **heartbeats** every 10 seconds; the master marks them offline after 60 s of silence.
-- Workers stream **log lines** back to the master in batches so the web UI's live log view works identically for remote and local tasks.
-- Workers **check for cancellation** every 5 seconds, so killing a run from the UI propagates to remote tasks promptly.
-- The master also runs its own **local worker pool** in parallel, so a single-node setup requires no flag changes — the feature is fully backward-compatible.
+| `--config` | `nagare.yaml` | Master configuration path |
+| `--api-key` | Configured API key | Overrides `NAGARE_API_KEY` and YAML `api_key` |
+| `--version` | `false` | Print version and exit |
 
 #### Routing tasks to specific workers
 Use `pool:` in your DAG task definition alongside the `--pools` flag on worker nodes:
@@ -171,8 +165,10 @@ tasks:
     pool: gpu          # only dispatched to workers started with --pools gpu
 ```
 
+Set a pool’s local size to `0` to leave its tasks for remote workers. Tasks in unlisted pools also remain queued for matching remote workers. The master handles `trigger_dag` tasks on its own control-plane queue.
+
 ### 8. Container Executor
-Any task can be sandboxed inside a Docker container by adding an `image:` field. Nagare pulls the image automatically if it is not present locally and streams pull progress to the task log. The container is removed after execution.
+Add an `image` field to run a command task in a Docker container. Nagare pulls the image automatically if it is not present locally and streams pull progress to the task log. The container is removed after execution.
 
 ```yaml
 id: container_demo
@@ -183,13 +179,16 @@ tasks:
     type: command
     image: "python:3.12-slim"          # Docker image — triggers the container executor
     workdir: "/data"                   # Working directory inside the container
+    network_mode: none
+    read_only_rootfs: true
     volumes:
       - "/tmp/input:/data:ro"          # host_path:container_path[:ro|rw]
       - "/tmp/output:/out:rw"
     resources:
       cpus: "1.0"                      # Fractional CPU limit (maps to --cpus)
       memory: "512m"                   # Memory limit: b / k / m / g suffix
-      gpus: "all"                      # GPU passthrough: "all" or a positive integer
+      gpus: "all"                      # GPU passthrough
+      pids_limit: 256
     command: |
       python3 process.py
 ```
@@ -203,15 +202,32 @@ tasks:
 | `volumes` | no | List of bind mounts in `host_path:container_path[:ro\|rw]` format |
 | `resources.cpus` | no | Fractional CPU count, e.g. `"0.5"`, `"4"` |
 | `resources.memory` | no | Memory limit with suffix: `"256m"`, `"2g"`, `"1073741824"` |
-| `resources.gpus` | no | `"all"` to pass through every GPU, or a positive integer string (`"1"`, `"2"`) |
+| `resources.gpus` | no | A positive integer string, `"all"`, or `"0"` for no GPU |
+| `resources.pids_limit` | no | Maximum processes, default 256 |
+| `network_mode` | no | `default` for standard Docker networking or `none` |
+| `read_only_rootfs` | no | Mount the container root filesystem read-only |
 
-**Rules:**
-- `image` requires `command` to be set.
-- `workdir`, `volumes`, and `resources` all require `image` to be set.
-- Tasks without `image` continue to run via the standard `sh -c` local executor — fully backward compatible.
-- GPU passthrough requires the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html) on the host.
+Container tasks use `command`, run with Linux capabilities dropped and use the no-new-privileges setting. GPU passthrough requires the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html) on the host.
 
-See `dags/container_example.yaml` for a working end-to-end example.
+See the [container example](examples/dags/container_example.yaml) for a runnable workflow.
+
+## CLI commands
+
+Use `nagare <command> --help` for command flags. Commands support `--api URL` and `--api-key KEY` before or after positional arguments. Their environment defaults are `NAGARE_API_URL` (defaults to `http://localhost:8080`) and `NAGARE_API_KEY`. Use `--json` on listing and inspection commands for machine-readable output.
+
+| Command | Purpose |
+|---|---|
+| `dags` | List DAGs |
+| `trigger <dag_id> [--inputs FILE]` | Start a manual run and optionally supply a JSON input file |
+| `pause <dag_id>` / `activate <dag_id>` | Pause or resume a schedule |
+| `runs [--dag ID] [--status STATUS] [--limit N]` | List recent runs |
+| `run <run_id>` / `tasks <run_id>` | Inspect a run or its tasks |
+| `logs <run_id> <task_id>` | Stream task output |
+| `retry <run_id> <task_id>` | Retry a task |
+| `kill <run_id> [task_id]` | Cancel a run or task |
+| `stats` / `workers` | Inspect the control plane and connected workers |
+
+For the pinned architecture swarm, use [the operator guide](.agents/skills/run-nagare-swarm/references/operations.md). The master seals the launch key after triggering. Use `scripts/nagare-swarm status` for local progress, or supply the retained key through `SWARM_OPERATOR_API_KEY` for authenticated swarm CLI commands.
 
 ---
 ## Observability
@@ -263,53 +279,46 @@ In the **Runs → Run Detail** view, each completed task row displays its durati
 ---
 ## Authentication
 
-By default Nagare starts with all API routes open and logs a warning. To protect the dashboard and API with a shared API key, configure it via any of the following (highest priority first):
+Set an API key to protect dashboard and operator requests. Nagare checks these sources in priority order.
 
-**1. CLI flag**
-```
-./nagare --api-key "your-secret-key"
-```
+1. The `--api-key` flag.
+2. The `NAGARE_API_KEY` environment variable.
+3. The `api_key` field in `nagare.yaml`.
 
-**2. Environment variable**
-```
-NAGARE_API_KEY="your-secret-key" ./nagare
-```
+Operator routes, including `GET /api/workers`, use `Authorization: Bearer <key>`. The dashboard prompts for the key and keeps it in the current page’s memory. Reloading the page prompts again. **Disconnect** clears the in-memory key.
 
-**3. `nagare.yaml`**
-```yaml
-api_key: "your-secret-key"
-```
-
-Once a key is set:
-- All `/api/*` routes require `Authorization: Bearer <key>`.
-- The web dashboard prompts for the key on first visit and stores it in `localStorage`. A **Disconnect** button in the sidebar clears it.
-- `/api/webhooks/` is **exempt** — it uses per-DAG HMAC-SHA256 signature verification instead (see [Zero-Config Webhooks](#6-zero-config-webhooks)).
-- Cluster worker routes (`/api/workers/*`) use the separate `--token` flag (unchanged).
+Worker protocol routes under `/api/workers/` use a separate worker token. When
+dashboard authentication is enabled, set `NAGARE_WORKER_TOKEN` on both the
+master and remote workers. Autoscaling requires this worker token in an
+authenticated deployment. Webhook routes use the
+[DAG’s signing secret](#6-signed-webhooks).
 
 ---
+## Workflow data and packs
+
+See [Run inputs, Artifacts, and event waits](docs/workflow-data.md) for immutable
+input JSON, typed Artifact publication, and durable event triggers. See
+[Workflow Packs](docs/workflow-packs.md) for local validation and rendering.
+
 ## Development
 
 If you want to contribute to the Nagare codebase and run the Next.js React frontend and Go API backend simultaneously with hot-reloading:
 
-### Prerequisites:
-- Go 1.20+
-- Node.js & npm
+### Prerequisites
+
+- Go 1.24 or newer and a C compiler for SQLite
+- Node.js LTS and npm
+- `mprocs` and `air` for the development launcher
 
 ### Running the Dev Environment
 We use `mprocs` to multiplex the frontend and backend into a single readable terminal, and `air` to hot-reload the Go binary.
 
 ```bash
+(cd web && npm ci)
 make dev
 ```
-This command automatically:
-1. Installs `mprocs` (via Homebrew if on Mac) and `air` (via `go install`) if you don't have them.
-2. Boots up the UI on `http://localhost:3000` (`npm run dev`)
-3. Boots up the API on `http://localhost:8080` (`air`)
-4. Proxies all frontend `/api/*` requests to the Go backend seamlessly.
 
-> **Note on Ports**: During development, you can access the UI on both ports. 
-> - **Port 3000** serves the live Next.js development server with hot-reloading. **Always use this port for UI development.**
-> - **Port 8080** runs the Go backend, which serves the static built files from your *last* `make build`. UI changes will not reflect here until you rebuild.
+Open `http://localhost:3000` for the hot-reloading Next.js dashboard. It proxies API requests to the Go development server on `http://localhost:8080`. Run `make test` for the Go race tests and `make lint` for Go lint, frontend lint, and TypeScript checks.
 
 
 ### Exiting the Dev Environment
