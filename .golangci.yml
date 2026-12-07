@@ -31,7 +31,6 @@ linters:
         - G304  # File path from variable — intentional (DAG loading, config)
         - G204  # Subprocess launched with variable — intentional (sh -c execution)
         - G117  # Secret field naming — false positive on config structs
-        - G114  # HTTP server without timeouts — known; tracked separately
         - G704  # SSRF via taint analysis — false positive for internal cluster calls
         - G601  # Implicit memory aliasing — Go 1.22+ fix
         - G115  # Integer overflow conversion — acceptable precision
@@ -65,12 +64,6 @@ linters:
           - errcheck
         text: "fmt\\.Fprintf"
 
-      # Fire-and-forget status updates in worker / cluster — these are best-effort
-      # writes in error-recovery code paths where a secondary error is not actionable
-      - path: "internal/(worker|cluster)/"
-        linters:
-          - errcheck
-        text: "UpdateTaskInstanceStatus|UpdateTaskInstanceStatusAndOutput|SetTaskStartedAt"
 
 issues:
   max-issues-per-linter: 50

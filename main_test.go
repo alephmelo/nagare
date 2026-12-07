@@ -1,6 +1,11 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -24,7 +29,7 @@ tasks:
   - id: map
     type: map
     map_over: source
-    command: echo {{item}}
+    command: echo "$NAGARE_MAP_ITEM"
   - id: ordinary
     type: command
     retries: 1
@@ -198,4 +203,106 @@ tasks:
 			t.Fatalf("%s attempt after recovery = %+v", runID, attempt)
 		}
 	}
+}
+
+func TestMasterDispatchesDependentTasksBeforePeriodicTick(t *testing.T) {
+	t.Setenv("NAGARE_API_KEY", "")
+	address, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := address.Addr().String()
+	if err := address.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "test-config.yaml")
+	if err := os.WriteFile(configPath, []byte("worker_pools: {default: 1}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workflow := `
+id: fast-handoff
+schedule: workflow_dispatch
+tasks:
+  - id: first
+    command: echo first
+  - id: second
+    command: echo second
+    depends_on: [first]
+`
+	dagDir := filepath.Join(dir, "dags")
+	if err := os.Mkdir(dagDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dagDir, "handoff.yaml"), []byte(workflow), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- runMaster(ctx, port, "", filepath.Join(dir, "db.sqlite"), dagDir, configPath, "", "")
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("master shutdown: %v", err)
+			}
+		case <-time.After(6 * time.Second):
+			t.Error("master did not stop after cancellation")
+		}
+	})
+
+	client := &http.Client{
+		Timeout:   250 * time.Millisecond,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	base := "http://" + port
+	waitForMasterResult(t, 3*time.Second, func() (bool, error) {
+		res, err := client.Get(base + "/api/stats")
+		if err != nil {
+			return false, nil
+		}
+		res.Body.Close()
+		return res.StatusCode == http.StatusOK, nil
+	})
+	res, err := client.Post(base+"/api/dags/fast-handoff/runs", "application/json", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var run models.DagRun
+	decodeErr := json.NewDecoder(res.Body).Decode(&run)
+	if err := errors.Join(res.Body.Close(), decodeErr); err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("trigger response: %s %v", res.Status, err)
+	}
+	waitForMasterResult(t, 4*time.Second, func() (bool, error) {
+		res, err := client.Get(base + "/api/runs/" + run.ID)
+		if err != nil {
+			return false, err
+		}
+		defer res.Body.Close()
+		var current models.DagRun
+		if err := json.NewDecoder(res.Body).Decode(&current); err != nil {
+			return false, err
+		}
+		return current.Status == models.RunSuccess, nil
+	})
+}
+
+func waitForMasterResult(t *testing.T, timeout time.Duration, condition func() (bool, error)) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		ready, err := condition()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ready {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("master did not reach expected state within %s", timeout)
 }

@@ -4,7 +4,7 @@
 # On macOS (Apple Silicon), Docker Desktop runs linux/arm64 containers natively.
 # Build with:
 #   docker build -t nagare:latest -f Dockerfile.worker .
-FROM golang:1.20-bookworm AS builder
+FROM golang:1.24-bookworm AS builder
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -13,7 +13,7 @@ RUN go mod download
 COPY . .
 # Build with nofrontend tag: skips the web/out embed so workers stay small
 # and the build doesn't require a pre-built Next.js output.
-RUN CGO_ENABLED=1 go build -tags nofrontend -o /nagare .
+RUN CGO_ENABLED=1 go build -tags "noaws nofrontend" -trimpath -ldflags="-s -w" -o /nagare .
 
 # Minimal runtime image.
 FROM debian:bookworm-slim

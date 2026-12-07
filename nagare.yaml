@@ -1,7 +1,7 @@
 # Global configuration for Nagare
 
 worker_pools:
-  default: 1   # keep low so the autoscaler stress test actually queues tasks
+  default: 1
   gpu_workers: 1
 
 cors:
@@ -26,7 +26,7 @@ cors:
 # cloud workers automatically.  Workers are ordinary nagare processes started
 # with --worker; the autoscaler handles the lifecycle transparently.
 #
-# To test locally with Docker, uncomment the block below and build the image
+# To test locally with Docker, set enabled: true below and build the image
 # first:
 #
 #   docker build -t nagare:latest -f Dockerfile.worker .
@@ -35,7 +35,7 @@ cors:
 # ---------------------------------------------------------------------------
 #
 autoscaler:
-  enabled: true
+  enabled: false
   provider: "docker"          # "docker" (local) | "aws" (production)
 
   # Scale up when a pool has more than this many queued tasks.
