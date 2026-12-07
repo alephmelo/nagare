@@ -3,6 +3,7 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
+    "schema_version",
     "summary",
     "seam",
     "steps",
@@ -11,38 +12,54 @@
     "checks"
   ],
   "properties": {
+    "schema_version": {
+      "type": "string",
+      "enum": [
+        "1.0"
+      ]
+    },
     "summary": {
-      "type": "string"
+      "type": "string",
+      "maxLength": 8192
     },
     "seam": {
-      "type": "string"
+      "type": "string",
+      "maxLength": 8192
     },
     "steps": {
       "type": "array",
       "items": {
-        "type": "string"
+        "type": "string",
+        "maxLength": 4096
       },
-      "minItems": 1
+      "minItems": 1,
+      "maxItems": 64
     },
     "invariants": {
       "type": "array",
       "items": {
-        "type": "string"
+        "type": "string",
+        "maxLength": 4096
       },
-      "minItems": 1
+      "minItems": 1,
+      "maxItems": 64
     },
     "risks": {
       "type": "array",
       "items": {
-        "type": "string"
-      }
+        "type": "string",
+        "maxLength": 4096
+      },
+      "maxItems": 64
     },
     "checks": {
       "type": "array",
       "items": {
-        "type": "string"
+        "type": "string",
+        "maxLength": 4096
       },
-      "minItems": 1
+      "minItems": 1,
+      "maxItems": 64
     }
   }
 }
