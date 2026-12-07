@@ -1,4 +1,5 @@
 import { ExecutionTopology, projectExecutionTopology } from "../executionTopology";
+import { runAPI, taskAPI } from "../routes";
 
 export interface InspectionMetrics {
   duration_ms: number;
@@ -14,6 +15,15 @@ export interface InspectionLogs {
   exact: boolean;
 }
 
+export interface InspectionWait {
+  source: string;
+  kind: string;
+  correlation_key: string;
+  expires_at: string;
+  event_id?: number;
+  outcome?: string;
+}
+
 export interface InspectionAttempt {
   id: string;
   task_id: string;
@@ -22,7 +32,7 @@ export interface InspectionAttempt {
   display_sequence: number;
   status: string;
   command: string;
-  output: string;
+  output?: string;
   item_value: string | null;
   created_at: string;
   updated_at: string;
@@ -30,6 +40,7 @@ export interface InspectionAttempt {
   completed_at: string | null;
   duration_ms: number | null;
   metrics?: InspectionMetrics;
+  wait?: InspectionWait;
   logs: InspectionLogs;
 }
 
@@ -102,7 +113,7 @@ export interface InspectionTaskSummary {
 export function inspectionTopologyDefinitions(
   inspection: RunInspection
 ): InspectionTopologyDefinition[] {
-  return inspection.logical_tasks
+  return (inspection.logical_tasks ?? [])
     .filter((task) => task.kind === "definition")
     .map((task) => ({
       ID: task.id,
@@ -112,7 +123,7 @@ export function inspectionTopologyDefinitions(
 }
 
 export function inspectionCurrentTasks(inspection: RunInspection): InspectionCurrentTask[] {
-  return inspection.logical_tasks.filter(
+  return (inspection.logical_tasks ?? []).filter(
     (task): task is InspectionCurrentTask => task.current_attempt !== null
   );
 }
@@ -215,7 +226,7 @@ export function summarizeInspectionTasks(
 ): InspectionTaskSummary {
   const statuses = tasks.map((task) => task.current_attempt.status);
   const completed = statuses.filter((status) =>
-    ["success", "failed", "cancelled"].includes(status)
+    ["success", "failed", "cancelled", "skipped"].includes(status)
   ).length;
   return {
     success: statuses.filter((status) => status === "success").length,
@@ -236,23 +247,17 @@ export function inspectionAttemptDuration(attempt: InspectionAttempt): number | 
   return attempt.duration_ms ?? attempt.metrics?.duration_ms ?? null;
 }
 
-export function inspectionLogStreamURL(
-  runID: string,
-  logs: InspectionLogs,
-  authToken?: string | null
-): string {
-  const query: string[] = [];
-  if (authToken) query.push(`token=${encodeURIComponent(authToken)}`);
-  if (logs.exact) query.push("exact=true");
-  const suffix = query.length > 0 ? `?${query.join("&")}` : "";
-  return `/api/runs/${runID}/tasks/${logs.task_attempt_id}/logs${suffix}`;
+export function inspectionLogStreamURL(runID: string, logs: InspectionLogs): string {
+  const suffix = logs.exact ? "?exact=true" : "";
+  return `${taskAPI(runID, logs.task_attempt_id)}/logs${suffix}`;
 }
 
 export async function fetchRunInspection(
   runID: string,
-  fetcher: typeof fetch
+  fetcher: typeof fetch,
+  signal?: AbortSignal
 ): Promise<RunInspection> {
-  const response = await fetcher(`/api/runs/${runID}/inspection`);
+  const response = await fetcher(`${runAPI(runID)}/inspection?include_output=false`, { signal });
   if (!response.ok) throw new Error(`run inspection failed: ${response.status}`);
   return response.json();
 }

@@ -1,35 +1,23 @@
 import { Badge, MantineSize } from "@mantine/core";
 
-const STATUS_LABELS: Record<string, string> = {
-  success: "Success",
-  failed: "Failed",
-  running: "Running",
-  queued: "Queued",
-  up_for_retry: "Retrying",
-  cancelled: "Cancelled",
-};
+const STATUSES = new Map([
+  ["pending", { label: "Pending", color: "gray" }],
+  ["success", { label: "Success", color: "green" }],
+  ["failed", { label: "Failed", color: "red" }],
+  ["running", { label: "Running", color: "blue" }],
+  ["queued", { label: "Queued", color: "yellow" }],
+  ["up_for_retry", { label: "Retrying", color: "orange" }],
+  ["cancelled", { label: "Cancelled", color: "gray" }],
+  ["waiting", { label: "Waiting", color: "violet" }],
+  ["skipped", { label: "Skipped", color: "gray" }],
+]);
 
 export function getStatusColor(status: string) {
-  switch (status.toLowerCase()) {
-    case "success":
-      return "green";
-    case "failed":
-      return "red";
-    case "running":
-      return "blue";
-    case "queued":
-      return "yellow";
-    case "up_for_retry":
-      return "orange";
-    case "cancelled":
-      return "gray";
-    default:
-      return "gray";
-  }
+  return STATUSES.get(status.toLowerCase())?.color ?? "gray";
 }
 
 export function getStatusLabel(status: string) {
-  return STATUS_LABELS[status.toLowerCase()] || status;
+  return STATUSES.get(status.toLowerCase())?.label ?? status;
 }
 
 interface StatusBadgeProps {

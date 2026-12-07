@@ -1,10 +1,12 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useMemo, useState } from "react";
+import dynamic from "next/dynamic";
+import Link from "next/link";
 import { apiFetch } from "../../lib/apiFetch";
 import { useVisibilityPoll } from "../../lib/useVisibilityPoll";
 import {
-  Title,
+  ActionIcon,
   Card,
   Badge,
   Group,
@@ -23,31 +25,21 @@ import {
 } from "@mantine/core";
 import {
   IconClock,
-  IconCpu,
   IconDatabase,
   IconCheck,
-  IconChartBar,
   IconRefresh,
   IconTrendingUp,
 } from "@tabler/icons-react";
-import { AreaChart, BarChart } from "@mantine/charts";
-import { useRouter } from "next/navigation";
+import { dagHref, runHref } from "../../lib/routes";
+import { PageHeader } from "../../components/ui/PageHeader";
+
+const MetricSeriesChart = dynamic(
+  () =>
+    import("../../components/blocks/MetricSeriesChart").then((module) => module.MetricSeriesChart),
+  { ssr: false, loading: () => <Skeleton height={200} radius="sm" /> }
+);
 
 // ---- Types ------------------------------------------------------------------
-
-interface TaskMetrics {
-  TaskInstanceID: string;
-  RunID: string;
-  DAGID: string;
-  TaskID: string;
-  DurationMs: number;
-  CpuUserMs: number;
-  CpuSystemMs: number;
-  PeakMemoryBytes: number;
-  ExitCode: number;
-  ExecutorType: string;
-  CreatedAt: string;
-}
 
 interface TimeSeriesPoint {
   timestamp: string;
@@ -155,7 +147,6 @@ function StatCard({
 // ---- Main Page --------------------------------------------------------------
 
 export default function MetricsPage() {
-  const router = useRouter();
   const [since, setSince] = useState("24h");
   const [dagFilter, setDagFilter] = useState<string | null>(null);
   const [overview, setOverview] = useState<OverviewData | null>(null);
@@ -163,107 +154,111 @@ export default function MetricsPage() {
   const [dags, setDags] = useState<{ value: string; label: string }[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const fetchData = useCallback(async () => {
-    try {
-      const [overviewRes, seriesRes, dagsRes] = await Promise.all([
-        apiFetch(`/api/metrics/overview?since=${since}`),
-        apiFetch(
-          `/api/metrics/timeseries?since=${since}&limit=500${dagFilter ? `&dag_id=${dagFilter}` : ""}`
-        ),
-        apiFetch("/api/dags"),
-      ]);
-
-      if (overviewRes.ok) setOverview(await overviewRes.json());
-      if (seriesRes.ok) setSeries((await seriesRes.json()) ?? []);
-      if (dagsRes.ok) {
-        const dagList: { ID: string }[] = await dagsRes.json();
-        setDags(dagList.map((d) => ({ value: d.ID, label: d.ID })));
+  const overviewURL = `/api/metrics/overview?${new URLSearchParams({ since })}`;
+  const refreshOverview = useVisibilityPoll({
+    intervalMs: 15000,
+    requestKey: overviewURL,
+    onPoll: async (signal) => {
+      try {
+        const response = await apiFetch(overviewURL, { signal });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!signal.aborted) setOverview(data);
+      } finally {
+        if (!signal.aborted) setLoading(false);
       }
-    } catch {
-      // noop — keep stale data
-    } finally {
-      setLoading(false);
+    },
+  });
+  const seriesQuery = new URLSearchParams({ since, limit: "500" });
+  if (dagFilter) seriesQuery.set("dag_id", dagFilter);
+  const seriesURL = `/api/metrics/timeseries?${seriesQuery}`;
+  const refreshSeries = useVisibilityPoll({
+    intervalMs: 15000,
+    requestKey: seriesURL,
+    onPoll: async (signal) => {
+      const response = await apiFetch(seriesURL, { signal });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (!signal.aborted) setSeries(Array.isArray(data) ? data : []);
+    },
+  });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    async function loadWorkflows() {
+      try {
+        const response = await apiFetch("/api/dags", { signal: controller.signal });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!controller.signal.aborted && Array.isArray(data)) {
+          setDags(data.map((dag: { ID: string }) => ({ value: dag.ID, label: dag.ID })));
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) console.error("Could not load workflow filters", error);
+      }
     }
-  }, [since, dagFilter]);
+    void loadWorkflows();
+    return () => controller.abort();
+  }, []);
 
-  useVisibilityPoll(fetchData, 15000, [fetchData]);
-
-  // ---- Transform time-series for charts -----------------------------------
-
-  // Duration area chart: each point is { time, duration_ms }
-  const durationChartData = series.map((p) => ({
-    time: new Date(p.timestamp).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    }),
-    "Duration (ms)": p.duration_ms,
-  }));
-
-  // Memory bar chart
-  const memoryChartData = series.map((p) => ({
-    time: new Date(p.timestamp).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    }),
-    "Memory (MB)": +(p.memory_bytes / (1024 * 1024)).toFixed(2),
-  }));
-
-  // CPU area chart
-  const cpuChartData = series.map((p) => ({
-    time: new Date(p.timestamp).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    }),
-    "CPU (ms)": p.cpu_ms,
-  }));
+  const chartData = useMemo(
+    () =>
+      series.map((point) => ({
+        timestamp: point.timestamp,
+        duration: point.duration_ms,
+        memory: +(point.memory_bytes / (1024 * 1024)).toFixed(2),
+        cpu: point.cpu_ms,
+      })),
+    [series]
+  );
+  const showDates = since === "7d" || since === "30d";
 
   const dagStats = overview?.dag_stats ?? [];
   const slowestTasks = overview?.slowest_tasks ?? [];
 
   return (
     <Stack gap="lg">
-      {/* Header */}
-      <Group justify="space-between">
-        <Group gap="sm">
-          <ThemeIcon color="violet" variant="light" size={36} radius="md">
-            <IconChartBar size={20} />
-          </ThemeIcon>
-          <Title order={2}>Metrics</Title>
-        </Group>
-        <Group gap="sm">
-          <Select
-            size="xs"
-            placeholder="All DAGs"
-            clearable
-            data={dags}
-            value={dagFilter}
-            onChange={setDagFilter}
-            w={180}
-          />
-          <SegmentedControl
-            size="xs"
-            value={since}
-            onChange={setSince}
-            data={[
-              { label: "1h", value: "1h" },
-              { label: "6h", value: "6h" },
-              { label: "24h", value: "24h" },
-              { label: "7d", value: "7d" },
-              { label: "30d", value: "30d" },
-            ]}
-          />
-          <Tooltip label="Refresh">
-            <ThemeIcon
-              variant="default"
-              size="sm"
-              style={{ cursor: "pointer" }}
-              onClick={fetchData}
-            >
-              <IconRefresh size={14} />
-            </ThemeIcon>
-          </Tooltip>
-        </Group>
-      </Group>
+      <PageHeader
+        title="Metrics"
+        actions={
+          <>
+            <Select
+              size="xs"
+              placeholder="All DAGs"
+              clearable
+              data={dags}
+              value={dagFilter}
+              onChange={setDagFilter}
+              w={180}
+            />
+            <SegmentedControl
+              size="xs"
+              value={since}
+              onChange={setSince}
+              data={[
+                { label: "1h", value: "1h" },
+                { label: "6h", value: "6h" },
+                { label: "24h", value: "24h" },
+                { label: "7d", value: "7d" },
+                { label: "30d", value: "30d" },
+              ]}
+            />
+            <Tooltip label="Refresh">
+              <ActionIcon
+                aria-label="Refresh metrics"
+                variant="default"
+                size="sm"
+                onClick={() => {
+                  refreshOverview();
+                  refreshSeries();
+                }}
+              >
+                <IconRefresh size={14} />
+              </ActionIcon>
+            </Tooltip>
+          </>
+        }
+      />
 
       {/* Overview Stat Cards */}
       <SimpleGrid cols={{ base: 2, sm: 2, lg: 4 }} spacing="sm">
@@ -303,92 +298,30 @@ export default function MetricsPage() {
 
       {/* Charts Row */}
       <SimpleGrid cols={{ base: 1, md: 2 }} spacing="sm">
-        {/* Duration over time */}
-        <Card withBorder padding="md">
-          <Text fw={600} size="sm" mb="md">
-            Task Duration Over Time
-          </Text>
-          {loading || series.length === 0 ? (
-            <Box h={200}>
-              {loading ? (
-                <Skeleton height={200} radius="sm" />
-              ) : (
-                <Text c="dimmed" ta="center" pt={80} size="sm">
-                  No data for this time range
-                </Text>
-              )}
-            </Box>
-          ) : (
-            <AreaChart
-              h={200}
-              data={durationChartData}
-              dataKey="time"
-              series={[{ name: "Duration (ms)", color: "teal.6" }]}
-              curveType="monotone"
-              withDots={false}
-              gridAxis="xy"
-              tickLine="xy"
-              strokeWidth={2}
-            />
-          )}
-        </Card>
-
-        {/* Memory usage */}
-        <Card withBorder padding="md">
-          <Text fw={600} size="sm" mb="md">
-            Peak Memory Usage (MB)
-          </Text>
-          {loading || series.length === 0 ? (
-            <Box h={200}>
-              {loading ? (
-                <Skeleton height={200} radius="sm" />
-              ) : (
-                <Text c="dimmed" ta="center" pt={80} size="sm">
-                  No data for this time range
-                </Text>
-              )}
-            </Box>
-          ) : (
-            <BarChart
-              h={200}
-              data={memoryChartData}
-              dataKey="time"
-              series={[{ name: "Memory (MB)", color: "grape.6" }]}
-              gridAxis="xy"
-              tickLine="xy"
-            />
-          )}
-        </Card>
-
-        {/* CPU time */}
-        <Card withBorder padding="md">
-          <Text fw={600} size="sm" mb="md">
-            CPU Time (ms)
-          </Text>
-          {loading || series.length === 0 ? (
-            <Box h={200}>
-              {loading ? (
-                <Skeleton height={200} radius="sm" />
-              ) : (
-                <Text c="dimmed" ta="center" pt={80} size="sm">
-                  No data for this time range
-                </Text>
-              )}
-            </Box>
-          ) : (
-            <AreaChart
-              h={200}
-              data={cpuChartData}
-              dataKey="time"
-              series={[{ name: "CPU (ms)", color: "orange.6" }]}
-              curveType="monotone"
-              withDots={false}
-              gridAxis="xy"
-              tickLine="xy"
-              strokeWidth={2}
-            />
-          )}
-        </Card>
+        {[
+          { metric: "duration", title: "Task Duration Over Time" },
+          { metric: "memory", title: "Peak Memory Usage (MB)" },
+          { metric: "cpu", title: "CPU Time (ms)" },
+        ].map(({ metric, title }) => (
+          <Card key={metric} withBorder padding="md">
+            <Text fw={600} size="sm" mb="md">
+              {title}
+            </Text>
+            {loading ? (
+              <Skeleton height={200} radius="sm" />
+            ) : chartData.length > 0 ? (
+              <MetricSeriesChart
+                metric={metric as "duration" | "memory" | "cpu"}
+                data={chartData}
+                showDates={showDates}
+              />
+            ) : (
+              <Text c="dimmed" ta="center" h={200} pt={80} size="sm">
+                No data for this time range
+              </Text>
+            )}
+          </Card>
+        ))}
 
         {/* Success rate by DAG */}
         <Card withBorder padding="md">
@@ -444,61 +377,68 @@ export default function MetricsPage() {
             No metrics recorded yet. Run some tasks to see data here.
           </Text>
         ) : (
-          <Table striped highlightOnHover>
-            <Table.Thead>
-              <Table.Tr>
-                <Table.Th>DAG</Table.Th>
-                <Table.Th>Runs</Table.Th>
-                <Table.Th>Avg Duration</Table.Th>
-                <Table.Th>Max Duration</Table.Th>
-                <Table.Th>Avg Memory</Table.Th>
-                <Table.Th>Max Memory</Table.Th>
-                <Table.Th>Success Rate</Table.Th>
-              </Table.Tr>
-            </Table.Thead>
-            <Table.Tbody>
-              {dagStats.map((d) => (
-                <Table.Tr key={d.dag_id}>
-                  <Table.Td>
-                    <Anchor
-                      size="sm"
-                      fw={500}
-                      onClick={() => router.push(`/dags?id=${d.dag_id}`)}
-                      style={{ cursor: "pointer" }}
-                    >
-                      {d.dag_id}
-                    </Anchor>
-                  </Table.Td>
-                  <Table.Td>
-                    <Text size="sm">{d.count}</Text>
-                  </Table.Td>
-                  <Table.Td>
-                    <Text size="sm">{fmtDuration(d.avg_duration_ms)}</Text>
-                  </Table.Td>
-                  <Table.Td>
-                    <Text size="sm">{fmtDuration(d.max_duration_ms)}</Text>
-                  </Table.Td>
-                  <Table.Td>
-                    <Text size="sm">{fmtMemory(d.avg_memory_bytes)}</Text>
-                  </Table.Td>
-                  <Table.Td>
-                    <Text size="sm">{fmtMemory(d.max_memory_bytes)}</Text>
-                  </Table.Td>
-                  <Table.Td>
-                    <Badge
-                      color={
-                        d.success_rate >= 0.95 ? "green" : d.success_rate >= 0.7 ? "yellow" : "red"
-                      }
-                      variant="light"
-                      size="sm"
-                    >
-                      {fmtPercent(d.success_rate)}
-                    </Badge>
-                  </Table.Td>
+          <Table.ScrollContainer minWidth={720}>
+            <Table striped highlightOnHover>
+              <Table.Thead>
+                <Table.Tr>
+                  <Table.Th>DAG</Table.Th>
+                  <Table.Th>Runs</Table.Th>
+                  <Table.Th>Avg Duration</Table.Th>
+                  <Table.Th>Max Duration</Table.Th>
+                  <Table.Th>Avg Memory</Table.Th>
+                  <Table.Th>Max Memory</Table.Th>
+                  <Table.Th>Success Rate</Table.Th>
                 </Table.Tr>
-              ))}
-            </Table.Tbody>
-          </Table>
+              </Table.Thead>
+              <Table.Tbody>
+                {dagStats.map((d) => (
+                  <Table.Tr key={d.dag_id}>
+                    <Table.Td>
+                      <Anchor
+                        size="sm"
+                        fw={500}
+                        component={Link}
+                        href={dagHref(d.dag_id)}
+                        style={{ cursor: "pointer" }}
+                      >
+                        {d.dag_id}
+                      </Anchor>
+                    </Table.Td>
+                    <Table.Td>
+                      <Text size="sm">{d.count}</Text>
+                    </Table.Td>
+                    <Table.Td>
+                      <Text size="sm">{fmtDuration(d.avg_duration_ms)}</Text>
+                    </Table.Td>
+                    <Table.Td>
+                      <Text size="sm">{fmtDuration(d.max_duration_ms)}</Text>
+                    </Table.Td>
+                    <Table.Td>
+                      <Text size="sm">{fmtMemory(d.avg_memory_bytes)}</Text>
+                    </Table.Td>
+                    <Table.Td>
+                      <Text size="sm">{fmtMemory(d.max_memory_bytes)}</Text>
+                    </Table.Td>
+                    <Table.Td>
+                      <Badge
+                        color={
+                          d.success_rate >= 0.95
+                            ? "green"
+                            : d.success_rate >= 0.7
+                              ? "yellow"
+                              : "red"
+                        }
+                        variant="light"
+                        size="sm"
+                      >
+                        {fmtPercent(d.success_rate)}
+                      </Badge>
+                    </Table.Td>
+                  </Table.Tr>
+                ))}
+              </Table.Tbody>
+            </Table>
+          </Table.ScrollContainer>
         )}
       </Card>
 
@@ -519,68 +459,72 @@ export default function MetricsPage() {
             No metrics recorded yet.
           </Text>
         ) : (
-          <Table striped highlightOnHover>
-            <Table.Thead>
-              <Table.Tr>
-                <Table.Th>Task</Table.Th>
-                <Table.Th>DAG</Table.Th>
-                <Table.Th>Run</Table.Th>
-                <Table.Th>Duration</Table.Th>
-                <Table.Th>Peak Memory</Table.Th>
-                <Table.Th>Exit Code</Table.Th>
-                <Table.Th>Completed At</Table.Th>
-              </Table.Tr>
-            </Table.Thead>
-            <Table.Tbody>
-              {slowestTasks.map((t) => (
-                <Table.Tr key={t.task_instance_id}>
-                  <Table.Td>
-                    <Text size="sm" fw={500}>
-                      {t.task_id}
-                    </Text>
-                  </Table.Td>
-                  <Table.Td>
-                    <Anchor
-                      size="sm"
-                      onClick={() => router.push(`/dags?id=${t.dag_id}`)}
-                      style={{ cursor: "pointer" }}
-                    >
-                      {t.dag_id}
-                    </Anchor>
-                  </Table.Td>
-                  <Table.Td>
-                    <Anchor
-                      size="xs"
-                      c="dimmed"
-                      ff="monospace"
-                      onClick={() => router.push(`/runs?id=${t.run_id}`)}
-                      style={{ cursor: "pointer" }}
-                    >
-                      {t.run_id.slice(0, 20)}…
-                    </Anchor>
-                  </Table.Td>
-                  <Table.Td>
-                    <Badge color="red" variant="light" size="sm">
-                      {fmtDuration(t.duration_ms)}
-                    </Badge>
-                  </Table.Td>
-                  <Table.Td>
-                    <Text size="sm">{fmtMemory(t.peak_memory_bytes)}</Text>
-                  </Table.Td>
-                  <Table.Td>
-                    <Badge color={t.exit_code === 0 ? "green" : "red"} variant="light" size="sm">
-                      {t.exit_code}
-                    </Badge>
-                  </Table.Td>
-                  <Table.Td>
-                    <Text size="xs" c="dimmed">
-                      {new Date(t.created_at).toLocaleString()}
-                    </Text>
-                  </Table.Td>
+          <Table.ScrollContainer minWidth={720}>
+            <Table striped highlightOnHover>
+              <Table.Thead>
+                <Table.Tr>
+                  <Table.Th>Task</Table.Th>
+                  <Table.Th>DAG</Table.Th>
+                  <Table.Th>Run</Table.Th>
+                  <Table.Th>Duration</Table.Th>
+                  <Table.Th>Peak Memory</Table.Th>
+                  <Table.Th>Exit Code</Table.Th>
+                  <Table.Th>Completed At</Table.Th>
                 </Table.Tr>
-              ))}
-            </Table.Tbody>
-          </Table>
+              </Table.Thead>
+              <Table.Tbody>
+                {slowestTasks.map((t) => (
+                  <Table.Tr key={t.task_instance_id}>
+                    <Table.Td>
+                      <Text size="sm" fw={500}>
+                        {t.task_id}
+                      </Text>
+                    </Table.Td>
+                    <Table.Td>
+                      <Anchor
+                        size="sm"
+                        component={Link}
+                        href={dagHref(t.dag_id)}
+                        style={{ cursor: "pointer" }}
+                      >
+                        {t.dag_id}
+                      </Anchor>
+                    </Table.Td>
+                    <Table.Td>
+                      <Anchor
+                        size="xs"
+                        c="dimmed"
+                        ff="monospace"
+                        component={Link}
+                        href={runHref(t.run_id, t.task_id)}
+                        style={{ cursor: "pointer" }}
+                      >
+                        {t.run_id.slice(0, 20)}…
+                      </Anchor>
+                    </Table.Td>
+                    <Table.Td>
+                      <Badge color="red" variant="light" size="sm">
+                        {fmtDuration(t.duration_ms)}
+                      </Badge>
+                    </Table.Td>
+                    <Table.Td>
+                      <Text size="sm">{fmtMemory(t.peak_memory_bytes)}</Text>
+                    </Table.Td>
+                    <Table.Td>
+                      <Badge color={t.exit_code === 0 ? "green" : "red"} variant="light" size="sm">
+                        {t.exit_code}
+                      </Badge>
+                    </Table.Td>
+                    <Table.Td>
+                      <Text size="xs" c="dimmed">
+                        {new Date(t.created_at).toLocaleString()}
+                      </Text>
+                    </Table.Td>
+                  </Table.Tr>
+                ))}
+              </Table.Tbody>
+            </Table>
+          </Table.ScrollContainer>
         )}
       </Card>
 
@@ -590,70 +534,77 @@ export default function MetricsPage() {
           <Text fw={600} size="sm" mb="md">
             Recent Task Executions
           </Text>
-          <Table striped highlightOnHover>
-            <Table.Thead>
-              <Table.Tr>
-                <Table.Th>Task</Table.Th>
-                <Table.Th>Run</Table.Th>
-                <Table.Th>Duration</Table.Th>
-                <Table.Th>Memory</Table.Th>
-                <Table.Th>CPU</Table.Th>
-                <Table.Th>Status</Table.Th>
-                <Table.Th>Time</Table.Th>
-              </Table.Tr>
-            </Table.Thead>
-            <Table.Tbody>
-              {series
-                .slice()
-                .reverse()
-                .slice(0, 50)
-                .map((p, i) => (
-                  <Table.Tr key={i}>
-                    <Table.Td>
-                      <Text size="sm" fw={500}>
-                        {p.task_id}
-                      </Text>
-                    </Table.Td>
-                    <Table.Td>
-                      <Anchor
-                        size="xs"
-                        c="dimmed"
-                        ff="monospace"
-                        onClick={() => router.push(`/runs?id=${p.run_id}`)}
-                        style={{ cursor: "pointer" }}
-                      >
-                        {p.run_id.slice(0, 18)}…
-                      </Anchor>
-                    </Table.Td>
-                    <Table.Td>
-                      <Text size="sm">{fmtDuration(p.duration_ms)}</Text>
-                    </Table.Td>
-                    <Table.Td>
-                      <Text size="sm">{fmtMemory(p.memory_bytes)}</Text>
-                    </Table.Td>
-                    <Table.Td>
-                      <Text size="sm">{fmtDuration(p.cpu_ms)}</Text>
-                    </Table.Td>
-                    <Table.Td>
-                      <Badge
-                        color={
-                          p.status === "success" ? "green" : p.status === "failed" ? "red" : "gray"
-                        }
-                        variant="light"
-                        size="xs"
-                      >
-                        {p.status || "—"}
-                      </Badge>
-                    </Table.Td>
-                    <Table.Td>
-                      <Text size="xs" c="dimmed">
-                        {new Date(p.timestamp).toLocaleTimeString()}
-                      </Text>
-                    </Table.Td>
-                  </Table.Tr>
-                ))}
-            </Table.Tbody>
-          </Table>
+          <Table.ScrollContainer minWidth={720}>
+            <Table striped highlightOnHover>
+              <Table.Thead>
+                <Table.Tr>
+                  <Table.Th>Task</Table.Th>
+                  <Table.Th>Run</Table.Th>
+                  <Table.Th>Duration</Table.Th>
+                  <Table.Th>Memory</Table.Th>
+                  <Table.Th>CPU</Table.Th>
+                  <Table.Th>Status</Table.Th>
+                  <Table.Th>Time</Table.Th>
+                </Table.Tr>
+              </Table.Thead>
+              <Table.Tbody>
+                {series
+                  .slice()
+                  .reverse()
+                  .slice(0, 50)
+                  .map((p, i) => (
+                    <Table.Tr key={i}>
+                      <Table.Td>
+                        <Text size="sm" fw={500}>
+                          {p.task_id}
+                        </Text>
+                      </Table.Td>
+                      <Table.Td>
+                        <Anchor
+                          size="xs"
+                          c="dimmed"
+                          ff="monospace"
+                          component={Link}
+                          href={runHref(p.run_id, p.task_id)}
+                          style={{ cursor: "pointer" }}
+                        >
+                          {p.run_id.slice(0, 18)}…
+                        </Anchor>
+                      </Table.Td>
+                      <Table.Td>
+                        <Text size="sm">{fmtDuration(p.duration_ms)}</Text>
+                      </Table.Td>
+                      <Table.Td>
+                        <Text size="sm">{fmtMemory(p.memory_bytes)}</Text>
+                      </Table.Td>
+                      <Table.Td>
+                        <Text size="sm">{fmtDuration(p.cpu_ms)}</Text>
+                      </Table.Td>
+                      <Table.Td>
+                        <Badge
+                          color={
+                            p.status === "success"
+                              ? "green"
+                              : p.status === "failed"
+                                ? "red"
+                                : "gray"
+                          }
+                          variant="light"
+                          size="xs"
+                        >
+                          {p.status || "—"}
+                        </Badge>
+                      </Table.Td>
+                      <Table.Td>
+                        <Text size="xs" c="dimmed">
+                          {new Date(p.timestamp).toLocaleTimeString()}
+                        </Text>
+                      </Table.Td>
+                    </Table.Tr>
+                  ))}
+              </Table.Tbody>
+            </Table>
+          </Table.ScrollContainer>
         </Card>
       )}
     </Stack>

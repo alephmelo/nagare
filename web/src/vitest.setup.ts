@@ -31,3 +31,9 @@ function createLocalStorageMock() {
 }
 
 vi.stubGlobal("localStorage", createLocalStorageMock());
+vi.stubGlobal("matchMedia", (query: string) => ({
+  matches: false,
+  media: query,
+  addEventListener: () => {},
+  removeEventListener: () => {},
+}));

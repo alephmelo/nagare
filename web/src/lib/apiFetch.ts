@@ -1,35 +1,39 @@
-const STORAGE_KEY = "nagare_api_key";
-
 type OnUnauthorized = () => void;
 
-let globalOnUnauthorized: OnUnauthorized | null = null;
+let apiKey: string | null = null;
+let revision = 0;
+let onUnauthorized: OnUnauthorized | null = null;
 
-/** Register a callback invoked on any 401 response (clears the stored key). */
-export function registerUnauthorizedHandler(cb: OnUnauthorized) {
-  globalOnUnauthorized = cb;
+export function setAPIKey(key: string | null) {
+  apiKey = key;
+  revision++;
 }
 
-/**
- * Drop-in replacement for `fetch` that:
- * 1. Attaches `Authorization: Bearer <key>` when a key is stored.
- * 2. Fires the registered 401 handler when the server rejects the key.
- */
+export function registerUnauthorizedHandler(handler: OnUnauthorized) {
+  onUnauthorized = handler;
+  return () => {
+    if (onUnauthorized === handler) onUnauthorized = null;
+  };
+}
+
 export async function apiFetch(
   input: RequestInfo | URL,
   init: RequestInit = {}
 ): Promise<Response> {
-  const key = localStorage.getItem(STORAGE_KEY);
+  const request = input instanceof Request ? input : undefined;
+  const target = new URL(input instanceof Request ? input.url : input, window.location.href);
+  if (target.origin !== window.location.origin) return fetch(input, init);
 
-  const headers = new Headers(init.headers);
-  if (key) {
-    headers.set("Authorization", `Bearer ${key}`);
+  const headers = new Headers(init.headers ?? request?.headers);
+  if (apiKey) headers.set("Authorization", `Bearer ${apiKey}`);
+  const requestRevision = revision;
+  const response = await fetch(input, { ...init, headers });
+  if (
+    response.status === 401 &&
+    requestRevision === revision &&
+    !(init.signal ?? request?.signal)?.aborted
+  ) {
+    onUnauthorized?.();
   }
-
-  const res = await fetch(input, { ...init, headers });
-
-  if (res.status === 401 && globalOnUnauthorized) {
-    globalOnUnauthorized();
-  }
-
-  return res;
+  return response;
 }

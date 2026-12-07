@@ -137,6 +137,20 @@ describe("projectExecutionTopology", () => {
     });
   });
 
+  it("keeps the graph usable for empty run responses and distinct hyphenated dependencies", () => {
+    const topology = projectExecutionTopology(
+      [
+        { ID: "build-ui" },
+        { ID: "build" },
+        { ID: "test", DependsOn: ["build-ui"] },
+        { ID: "ui-test", DependsOn: ["build"] },
+      ],
+      null
+    );
+    expect(topology.nodes.map((node) => node.id)).toEqual(["build-ui", "build", "test", "ui-test"]);
+    expect(new Set(topology.edges.map((edge) => edge.id)).size).toBe(2);
+  });
+
   it("stages a runtime-only dependency before its definition consumer", () => {
     const topology = project(
       [{ ID: "consume", DependsOn: ["legacy"] }],

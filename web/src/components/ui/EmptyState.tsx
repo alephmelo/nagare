@@ -1,4 +1,4 @@
-import { Card, Center, Text } from "@mantine/core";
+import { Center, Text } from "@mantine/core";
 import { IconDatabaseOff } from "@tabler/icons-react";
 
 interface EmptyStateProps {
@@ -8,27 +8,25 @@ interface EmptyStateProps {
 
 export function EmptyState({ title = "No data found", description }: EmptyStateProps) {
   return (
-    <Card padding="xl" radius="md">
-      <Center style={{ flexDirection: "column" }} py="xl">
-        <IconDatabaseOff
-          size={48}
-          color="var(--mantine-color-gray-5)"
-          stroke={1.5}
-          style={{
-            marginBottom: 16,
-            animation: "float 4s ease-in-out infinite",
-          }}
-        />
+    <Center style={{ flexDirection: "column" }} py="xl">
+      <IconDatabaseOff
+        size={48}
+        color="var(--mantine-color-gray-5)"
+        stroke={1.5}
+        style={{
+          marginBottom: 16,
+          animation: "float 4s ease-in-out infinite",
+        }}
+      />
 
-        <Text c="dimmed" fw={600} size="lg">
-          {title}
+      <Text c="dimmed" fw={600} size="lg">
+        {title}
+      </Text>
+      {description && (
+        <Text c="dimmed" size="sm">
+          {description}
         </Text>
-        {description && (
-          <Text c="dimmed" size="sm">
-            {description}
-          </Text>
-        )}
-      </Center>
-    </Card>
+      )}
+    </Center>
   );
 }

@@ -1,6 +1,8 @@
 "use client";
 
 import { useState } from "react";
+import { PageHeader } from "../../components/ui/PageHeader";
+import { formatElapsed } from "../../lib/format";
 import { useVisibilityPoll } from "../../lib/useVisibilityPoll";
 import {
   Title,
@@ -76,13 +78,9 @@ interface CostSummary {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-function uptime(createdAt: string): string {
-  const secs = Math.floor((Date.now() - new Date(createdAt).getTime()) / 1000);
-  if (secs < 60) return `${secs}s`;
-  if (secs < 3600) return `${Math.floor(secs / 60)}m`;
-  const h = Math.floor(secs / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+function uptime(createdAt: string, terminatedAt: string | null): string {
+  const end = terminatedAt ? new Date(terminatedAt).getTime() : Date.now();
+  return formatElapsed((end - new Date(createdAt).getTime()) / 1000);
 }
 
 function instanceStatusBadge(status: string) {
@@ -243,9 +241,8 @@ function InstanceRow({ inst }: { inst: WorkerInstance }) {
         <Group gap={4}>
           <IconClockHour4 size={14} color="var(--mantine-color-dimmed)" />
           <Text size="sm" c="dimmed">
-            {inst.terminated_at
-              ? uptime(inst.created_at) + " (terminated)"
-              : uptime(inst.created_at)}
+            {uptime(inst.created_at, inst.terminated_at)}
+            {inst.terminated_at && " (terminated)"}
           </Text>
         </Group>
       </Table.Td>
@@ -266,40 +263,39 @@ export default function AutoscalerPage() {
   const [loading, setLoading] = useState(true);
   const [notConfigured, setNotConfigured] = useState(false);
 
-  const fetchData = async () => {
-    try {
-      const [statusRes, costsRes] = await Promise.all([
-        apiFetch("/api/autoscaler/status"),
-        apiFetch("/api/autoscaler/costs"),
-      ]);
-
-      if (statusRes.status === 503) {
-        setNotConfigured(true);
-        return;
+  const refresh = useVisibilityPoll({
+    enabled: !notConfigured,
+    intervalMs: 5000,
+    onPoll: async (signal) => {
+      try {
+        const [statusRes, costsRes] = await Promise.all([
+          apiFetch("/api/autoscaler/status", { signal }),
+          apiFetch("/api/autoscaler/costs", { signal }),
+        ]);
+        if (signal.aborted) return;
+        if (statusRes.status === 503) {
+          setNotConfigured(true);
+          return;
+        }
+        const [nextStatus, nextCosts] = await Promise.all([
+          statusRes.ok ? statusRes.json() : undefined,
+          costsRes.ok ? costsRes.json() : undefined,
+        ]);
+        if (signal.aborted) return;
+        if (nextStatus) {
+          setStatus(nextStatus);
+          setNotConfigured(false);
+        }
+        if (nextCosts) setCosts(nextCosts);
+      } catch (error) {
+        if (!signal.aborted) console.error("Failed to fetch autoscaler data", error);
+      } finally {
+        if (!signal.aborted) setLoading(false);
       }
+    },
+  });
 
-      if (statusRes.ok) {
-        const s: StatusSnapshot = await statusRes.json();
-        setStatus(s);
-        setNotConfigured(false);
-      }
-
-      if (costsRes.ok) {
-        const c: CostSummary = await costsRes.json();
-        setCosts(c);
-      }
-    } catch (err) {
-      console.error("Failed to fetch autoscaler data", err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useVisibilityPoll(() => {
-    if (!notConfigured) fetchData();
-  }, 5000);
-
-  const pools = status ? Object.values(status.pools) : [];
+  const pools = Object.values(status?.pools ?? {});
   const instances = status?.instances ?? [];
   // Show active (non-terminated) instances first, then sort by created_at desc.
   const sortedInstances = [...instances].sort((a, b) => {
@@ -310,12 +306,14 @@ export default function AutoscalerPage() {
 
   return (
     <>
-      <Group justify="space-between" mb="xl">
-        <Title order={2}>Autoscaler</Title>
-        <Button leftSection={<IconRefresh size={16} />} variant="light" onClick={fetchData}>
-          Refresh
-        </Button>
-      </Group>
+      <PageHeader
+        title="Autoscaler"
+        actions={
+          <Button leftSection={<IconRefresh size={16} />} variant="light" onClick={refresh}>
+            Refresh
+          </Button>
+        }
+      />
 
       {notConfigured ? (
         <Alert

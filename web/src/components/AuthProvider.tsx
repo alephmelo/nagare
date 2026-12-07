@@ -14,21 +14,15 @@ import {
   Title,
 } from "@mantine/core";
 import { IconActivity, IconLock } from "@tabler/icons-react";
-import { registerUnauthorizedHandler } from "../lib/apiFetch";
-
-const STORAGE_KEY = "nagare_api_key";
-
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+import { registerUnauthorizedHandler, setAPIKey } from "../lib/apiFetch";
 
 interface AuthContextValue {
-  apiKey: string | null;
+  hasAPIKey: boolean;
   clearApiKey: () => void;
 }
 
 const AuthContext = createContext<AuthContextValue>({
-  apiKey: null,
+  hasAPIKey: false,
   clearApiKey: () => {},
 });
 
@@ -36,141 +30,86 @@ export function useAuthContext() {
   return useContext(AuthContext);
 }
 
-// ---------------------------------------------------------------------------
-// Provider + Gate
-// ---------------------------------------------------------------------------
+type AuthState = "checking" | "open" | "authenticated" | "unauthenticated" | "offline";
 
-interface AuthProviderProps {
-  children: React.ReactNode;
-}
-
-/**
- * AuthProvider wraps the app and gates access behind an API-key prompt.
- *
- * Behaviour:
- * - If no key is stored we show a lock screen.
- * - On submit we probe GET /api/stats with the candidate key.
- * - 200 → store & proceed.  401 → show error.  Other errors / server with no
- *   auth → treat as open (200 with no key also passes through).
- */
-export function AuthProvider({ children }: AuthProviderProps) {
-  const [apiKey, setApiKeyState] = useState<string | null>(null);
-  const [isLoaded, setIsLoaded] = useState(false);
-
-  // Load stored key on mount.
-  useEffect(() => {
-    const stored = localStorage.getItem(STORAGE_KEY);
-    setApiKeyState(stored || null);
-    setIsLoaded(true);
-  }, []);
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [status, setStatus] = useState<AuthState>("checking");
+  const [probe, setProbe] = useState(0);
 
   const clearApiKey = useCallback(() => {
-    localStorage.removeItem(STORAGE_KEY);
-    setApiKeyState(null);
+    setAPIKey(null);
+    setStatus("unauthenticated");
   }, []);
 
-  // Wire the global 401 handler so any apiFetch 401 clears the key.
   useEffect(() => {
-    registerUnauthorizedHandler(clearApiKey);
+    const unregister = registerUnauthorizedHandler(clearApiKey);
+    return () => {
+      unregister();
+      setAPIKey(null);
+    };
   }, [clearApiKey]);
 
-  const persistKey = useCallback((key: string) => {
-    localStorage.setItem(STORAGE_KEY, key);
-    setApiKeyState(key);
-  }, []);
+  useEffect(() => {
+    // Remove credentials left in persistent storage by earlier versions.
+    try {
+      localStorage.removeItem("nagare_api_key");
+    } catch {
+      // Storage may be disabled in the browser.
+    }
 
-  if (!isLoaded) {
+    const controller = new AbortController();
+    async function check() {
+      try {
+        const response = await fetch("/api/stats", { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setStatus(response.ok ? "open" : response.status === 401 ? "unauthenticated" : "offline");
+      } catch {
+        if (!controller.signal.aborted) setStatus("offline");
+      }
+    }
+    void check();
+    return () => controller.abort();
+  }, [probe]);
+
+  const authenticate = (key: string) => {
+    setAPIKey(key);
+    setStatus("authenticated");
+  };
+
+  if (status === "checking") {
     return (
       <Center h="100vh">
-        <Loader color="cyan" />
+        <Loader aria-label="Connecting to Nagare" color="cyan" />
       </Center>
     );
   }
 
-  // If there's no stored key, check whether the server requires one.
-  // We render the gate only when the server actually responds 401 without a key.
+  if (status === "offline") {
+    return (
+      <Center h="100vh">
+        <Stack align="center">
+          <Text role="status">Could not reach the Nagare API.</Text>
+          <Button
+            onClick={() => {
+              setStatus("checking");
+              setProbe((attempt) => attempt + 1);
+            }}
+          >
+            Retry
+          </Button>
+        </Stack>
+      </Center>
+    );
+  }
+
+  if (status === "unauthenticated") return <LoginScreen onAuthenticated={authenticate} />;
+
   return (
-    <AuthContext.Provider value={{ apiKey, clearApiKey }}>
-      <AuthGate apiKey={apiKey} onAuthenticated={persistKey} onClear={clearApiKey}>
-        {children}
-      </AuthGate>
+    <AuthContext.Provider value={{ hasAPIKey: status === "authenticated", clearApiKey }}>
+      {children}
     </AuthContext.Provider>
   );
 }
-
-// ---------------------------------------------------------------------------
-// Gate component
-// ---------------------------------------------------------------------------
-
-interface AuthGateProps {
-  apiKey: string | null;
-  onAuthenticated: (key: string) => void;
-  onClear: () => void;
-  children: React.ReactNode;
-}
-
-function AuthGate({ apiKey, onAuthenticated, onClear, children }: AuthGateProps) {
-  const [checking, setChecking] = useState(true);
-  const [needsAuth, setNeedsAuth] = useState(false);
-
-  // Probe the API to determine if auth is required.
-  useEffect(() => {
-    let cancelled = false;
-
-    async function probe() {
-      setChecking(true);
-      try {
-        const headers: HeadersInit = {};
-        if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
-        const res = await fetch("/api/stats", { headers });
-
-        if (cancelled) return;
-
-        if (res.status === 401) {
-          // Server requires a key — show gate.
-          setNeedsAuth(true);
-          if (apiKey) {
-            // Stored key is stale — clear it.
-            onClear();
-          }
-        } else {
-          // 200 or any other status — server is reachable (open or authed).
-          setNeedsAuth(false);
-        }
-      } catch {
-        // Network error — still render the app; let individual pages handle it.
-        if (!cancelled) setNeedsAuth(false);
-      } finally {
-        if (!cancelled) setChecking(false);
-      }
-    }
-
-    probe();
-    return () => {
-      cancelled = true;
-    };
-    // Re-probe when apiKey changes (e.g. after successful login or logout).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [apiKey]);
-
-  if (checking) {
-    return (
-      <Center h="100vh">
-        <Loader color="cyan" />
-      </Center>
-    );
-  }
-
-  if (needsAuth) {
-    return <LoginScreen onAuthenticated={onAuthenticated} />;
-  }
-
-  return <>{children}</>;
-}
-
-// ---------------------------------------------------------------------------
-// Login screen
-// ---------------------------------------------------------------------------
 
 interface LoginScreenProps {
   onAuthenticated: (key: string) => void;

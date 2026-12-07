@@ -1,27 +1,71 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 
-/**
- * useVisibilityPoll runs `fn` immediately and then on a `intervalMs` interval,
- * but pauses automatically while the browser tab is hidden (document.hidden).
- * This prevents background tabs from hammering the API during active runs.
- */
-export function useVisibilityPoll(fn: () => void, intervalMs: number, deps: unknown[] = []) {
-  // Stable ref so the interval callback always calls the latest version of fn
-  // without needing to be recreated (which would reset the timer).
-  const fnRef = useRef(fn);
+interface VisibilityPollOptions {
+  enabled?: boolean;
+  intervalMs: number;
+  requestKey?: string;
+  onPoll: (signal: AbortSignal) => Promise<void>;
+}
+
+export function useVisibilityPoll({
+  enabled = true,
+  intervalMs,
+  requestKey,
+  onPoll,
+}: VisibilityPollOptions): () => void {
+  const latestPoll = useRef(onPoll);
+  const refresh = useRef<() => void>(() => {});
+
   useEffect(() => {
-    fnRef.current = fn;
-  });
+    latestPoll.current = onPoll;
+  }, [onPoll]);
 
   useEffect(() => {
-    fnRef.current();
+    let active: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let closed = false;
 
-    const tick = () => {
-      if (!document.hidden) fnRef.current();
+    async function poll() {
+      if (document.hidden || active) return;
+      const request = new AbortController();
+      active = request;
+      try {
+        await latestPoll.current(request.signal);
+      } catch (error) {
+        if (!request.signal.aborted) console.error("Polling failed", error);
+      } finally {
+        if (active === request) {
+          active = undefined;
+          if (!closed && enabled && !document.hidden) timer = setTimeout(tick, intervalMs);
+        }
+      }
+    }
+
+    refresh.current = () => {
+      clearTimeout(timer);
+      active?.abort();
+      active = undefined;
+      void poll();
     };
 
-    const id = setInterval(tick, intervalMs);
-    return () => clearInterval(id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [intervalMs, ...deps]);
+    const tick = () => void poll();
+    const onVisibilityChange = () => {
+      clearTimeout(timer);
+      tick();
+    };
+    if (enabled) {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      tick();
+    }
+
+    return () => {
+      closed = true;
+      refresh.current = () => {};
+      active?.abort();
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [enabled, intervalMs, requestKey]);
+
+  return useCallback(() => refresh.current(), []);
 }

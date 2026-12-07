@@ -1,4 +1,4 @@
-import { Menu, UnstyledButton, Group, Text } from "@mantine/core";
+import { Menu, ScrollArea, UnstyledButton, Group, Text } from "@mantine/core";
 import { IconFilter, IconCheck } from "@tabler/icons-react";
 
 interface Option {
@@ -49,17 +49,19 @@ export function TableColumnFilter({
       </Menu.Target>
       <Menu.Dropdown>
         <Menu.Label>{menuLabel}</Menu.Label>
-        {options.map((opt) => (
-          <Menu.Item
-            key={opt.value}
-            onClick={() => onChange(opt.value)}
-            leftSection={
-              value === opt.value ? <IconCheck size={14} /> : <div style={{ width: 14 }} />
-            }
-          >
-            {opt.label}
-          </Menu.Item>
-        ))}
+        <ScrollArea.Autosize mah={320} type="auto">
+          {options.map((opt) => (
+            <Menu.Item
+              key={opt.value}
+              onClick={() => onChange(opt.value)}
+              leftSection={
+                value === opt.value ? <IconCheck size={14} /> : <div style={{ width: 14 }} />
+              }
+            >
+              {opt.label}
+            </Menu.Item>
+          ))}
+        </ScrollArea.Autosize>
       </Menu.Dropdown>
     </Menu>
   );

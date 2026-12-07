@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useVisibilityPoll } from "../lib/useVisibilityPoll";
 import {
   Title,
@@ -15,7 +15,6 @@ import {
   Tooltip,
   Alert,
   List,
-  Switch,
   SimpleGrid,
   Collapse,
   Divider,
@@ -27,27 +26,19 @@ import {
   IconAlertTriangle,
   IconActivity,
   IconAlertCircle,
-  IconPlayerPlay,
   IconTimelineEvent,
   IconSitemap,
   IconChevronDown,
   IconChevronUp,
 } from "@tabler/icons-react";
-import { useRouter } from "next/navigation";
-import { notifications } from "@mantine/notifications";
+import Link from "next/link";
+import { dagHref, runsAPI } from "../lib/routes";
+import { WorkflowRowActions } from "../components/blocks/WorkflowActions";
 import { apiFetch } from "../lib/apiFetch";
 import { PageHeader } from "../components/ui/PageHeader";
 import { EmptyState } from "../components/ui/EmptyState";
-import { RunsTable, Run } from "../components/blocks/RunsTable";
-
-// Run interface imported from RunsTable
-
-interface Dag {
-  ID: string;
-  Schedule: string;
-  Description: string;
-  Paused: boolean;
-}
+import { RunsTable } from "../components/blocks/RunsTable";
+import type { Dag, Run } from "../lib/workflows";
 
 interface SystemStats {
   active_runs: number;
@@ -103,8 +94,6 @@ export default function Dashboard() {
   const [dags, setDags] = useState<Dag[]>([]);
   const [dagErrors, setDagErrors] = useState<Record<string, string>>({});
   const [stats, setStats] = useState<SystemStats | null>(null);
-  const [triggering, setTriggering] = useState<Record<string, boolean>>({});
-  const [pausing, setPausing] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [showErrors, setShowErrors] = useState(false);
@@ -116,87 +105,49 @@ export default function Dashboard() {
   const [totalRuns, setTotalRuns] = useState(0);
   const limit = 10;
 
-  const router = useRouter();
-
-  const fetchData = async () => {
-    try {
-      const isInitial = !stats && dags.length === 0;
-      if (isInitial) setLoading(true);
-      else setRefreshing(true);
-
-      const [runsRes, dagsRes, errorsRes, statsRes] = await Promise.all([
-        apiFetch(
-          `/api/runs?page=${page}&limit=${limit}&dag_id=${dagFilter || "all"}&status=${statusFilter || "all"}&trigger=${triggerFilter || "all"}`
-        ),
-        apiFetch("/api/dags"),
-        apiFetch("/api/dags/errors"),
-        apiFetch("/api/stats"),
-      ]);
-
-      if (runsRes.ok) {
-        const runsData = await runsRes.json();
-        setRuns(runsData.data || []);
-        setTotalRuns(runsData.total || 0);
+  const url = runsAPI({ page, limit, dagFilter, statusFilter, triggerFilter });
+  const refresh = useVisibilityPoll({
+    intervalMs: 5000,
+    requestKey: url,
+    onPoll: async (signal) => {
+      if (!loading) setRefreshing(true);
+      try {
+        const [runsRes, dagsRes, errorsRes, statsRes] = await Promise.all([
+          apiFetch(url, { signal }),
+          apiFetch("/api/dags", { signal }),
+          apiFetch("/api/dags/errors", { signal }),
+          apiFetch("/api/stats", { signal }),
+        ]);
+        const [runPage, workflows, errors, stats] = await Promise.all([
+          runsRes.ok ? runsRes.json() : undefined,
+          dagsRes.ok ? dagsRes.json() : undefined,
+          errorsRes.ok ? errorsRes.json() : undefined,
+          statsRes.ok ? statsRes.json() : undefined,
+        ]);
+        if (signal.aborted) return;
+        if (runPage) {
+          setRuns(Array.isArray(runPage.data) ? runPage.data : []);
+          setTotalRuns(runPage.total ?? 0);
+        }
+        if (dagsRes.ok) setDags(Array.isArray(workflows) ? workflows : []);
+        if (errorsRes.ok) setDagErrors(errors ?? {});
+        if (stats) setStats(stats);
+      } catch (error) {
+        if (!signal.aborted) console.error("Failed to fetch data", error);
+      } finally {
+        if (!signal.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
+    },
+  });
 
-      if (dagsRes.ok) setDags(await dagsRes.json());
-      if (errorsRes.ok) setDagErrors((await errorsRes.json()) || {});
-      if (statsRes.ok) setStats(await statsRes.json());
-    } catch (err) {
-      console.error("Failed to fetch data", err);
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  };
-
-  useVisibilityPoll(fetchData, 5000, [page, dagFilter, statusFilter, triggerFilter]);
-
-  const handleTrigger = async (dagID: string) => {
-    setTriggering((prev) => ({ ...prev, [dagID]: true }));
-    try {
-      const res = await apiFetch(`/api/dags/${dagID}/runs`, { method: "POST" });
-      if (res.ok) {
-        const run = await res.json();
-        router.push(`/runs/?id=${run.ID}`);
-      }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setTriggering((prev) => ({ ...prev, [dagID]: false }));
-    }
-  };
-
-  const handleTogglePause = async (dagID: string, currentlyPaused: boolean) => {
-    setPausing((prev) => ({ ...prev, [dagID]: true }));
-    setDags((prev) => prev.map((d) => (d.ID === dagID ? { ...d, Paused: !currentlyPaused } : d)));
-    try {
-      const action = currentlyPaused ? "activate" : "pause";
-      const res = await apiFetch(`/api/dags/${dagID}/${action}`, { method: "POST" });
-      if (!res.ok) {
-        setDags((prev) =>
-          prev.map((d) => (d.ID === dagID ? { ...d, Paused: currentlyPaused } : d))
-        );
-        notifications.show({
-          title: "Action Failed",
-          message: `Could not ${action} ${dagID}.`,
-          color: "red",
-        });
-      } else {
-        notifications.show({
-          title: currentlyPaused ? "Pipeline Activated" : "Pipeline Paused",
-          message: currentlyPaused
-            ? `${dagID} is now active and will run on schedule.`
-            : `${dagID} is paused. Scheduled runs are suspended.`,
-          color: currentlyPaused ? "green" : "yellow",
-        });
-      }
-    } catch (err) {
-      console.error(err);
-      setDags((prev) => prev.map((d) => (d.ID === dagID ? { ...d, Paused: currentlyPaused } : d)));
-    } finally {
-      setPausing((prev) => ({ ...prev, [dagID]: false }));
-    }
+  const onPaused = (id: string, paused: boolean) => {
+    setDags((previous) =>
+      previous.map((dag) => (dag.ID === id ? { ...dag, Paused: paused } : dag))
+    );
+    refresh();
   };
 
   return (
@@ -204,7 +155,7 @@ export default function Dashboard() {
       <PageHeader
         title="Dashboard"
         actions={
-          <Button leftSection={<IconRefresh size={16} />} variant="light" onClick={fetchData}>
+          <Button leftSection={<IconRefresh size={16} />} variant="light" onClick={refresh}>
             Refresh
           </Button>
         }
@@ -321,7 +272,7 @@ export default function Dashboard() {
                       c="dimmed"
                       style={{ letterSpacing: "1px" }}
                     >
-                      Pipeline
+                      Workflow
                     </Text>
                   </Table.Th>
                   <Table.Th
@@ -360,15 +311,13 @@ export default function Dashboard() {
                 {dags?.map((dag) => (
                   <Table.Tr
                     key={dag.ID}
-                    onClick={() => router.push(`/dags?id=${dag.ID}`)}
                     className="row-hover"
                     style={{
-                      cursor: "pointer",
                       opacity: dag.Paused ? 0.6 : 1,
                     }}
                   >
                     <Table.Td>
-                      <Text fw={600} size="sm">
+                      <Text component={Link} href={dagHref(dag.ID)} fw={600} size="sm">
                         {dag.ID}
                       </Text>
                       <Tooltip
@@ -405,46 +354,7 @@ export default function Dashboard() {
                       )}
                     </Table.Td>
                     <Table.Td align="right">
-                      <Group gap="xs" justify="flex-end" wrap="nowrap">
-                        <Tooltip
-                          label={dag.Paused ? "Activate pipeline" : "Pause pipeline"}
-                          position="left"
-                        >
-                          <span
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (!pausing[dag.ID]) handleTogglePause(dag.ID, dag.Paused);
-                            }}
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              cursor: "pointer",
-                            }}
-                          >
-                            <Switch
-                              checked={!dag.Paused}
-                              disabled={pausing[dag.ID]}
-                              size="sm"
-                              color="blue"
-                              readOnly
-                            />
-                          </span>
-                        </Tooltip>
-                        <Tooltip label="Trigger Pipeline" position="left">
-                          <ActionIcon
-                            variant="light"
-                            color="blue"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleTrigger(dag.ID);
-                            }}
-                            loading={triggering[dag.ID]}
-                            disabled={triggering[dag.ID]}
-                          >
-                            <IconPlayerPlay size={16} />
-                          </ActionIcon>
-                        </Tooltip>
-                      </Group>
+                      <WorkflowRowActions dag={dag} onPaused={onPaused} />
                     </Table.Td>
                   </Table.Tr>
                 ))}
@@ -472,7 +382,7 @@ export default function Dashboard() {
         onStatusFilterChange={setStatusFilter}
         triggerFilter={triggerFilter}
         onTriggerFilterChange={setTriggerFilter}
-        onRunKilled={fetchData}
+        onRunKilled={refresh}
       />
     </>
   );

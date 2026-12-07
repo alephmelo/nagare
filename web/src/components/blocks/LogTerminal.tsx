@@ -7,6 +7,7 @@ import {
   IconMinimize,
 } from "@tabler/icons-react";
 import { forwardRef, useState } from "react";
+import { useClipboard } from "@mantine/hooks";
 
 interface LogTerminalProps {
   label?: string;
@@ -17,14 +18,8 @@ interface LogTerminalProps {
 
 export const LogTerminal = forwardRef<HTMLElement, LogTerminalProps>(
   ({ label = "Output Log", isLive, content, isFailed }, ref) => {
-    const [copied, setCopied] = useState(false);
+    const clipboard = useClipboard();
     const [isExpanded, setExpanded] = useState(false);
-
-    const handleCopy = async () => {
-      await navigator.clipboard.writeText(content);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    };
 
     return (
       <Box mb="md">
@@ -70,18 +65,24 @@ export const LogTerminal = forwardRef<HTMLElement, LogTerminalProps>(
                 </Text>
               </Group>
             )}
-            <Tooltip label={copied ? "Copied!" : "Copy to clipboard"}>
+            <Tooltip label={clipboard.copied ? "Copied!" : "Copy to clipboard"}>
               <ActionIcon
+                aria-label={`Copy ${label.toLowerCase()}`}
                 variant="subtle"
                 size="xs"
-                color={copied ? "green" : "gray"}
-                onClick={handleCopy}
+                color={clipboard.copied ? "green" : "gray"}
+                onClick={() => {
+                  clipboard.reset();
+                  clipboard.copy(content);
+                }}
               >
-                {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                {clipboard.copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
               </ActionIcon>
             </Tooltip>
             <Tooltip label={isExpanded ? "Collapse" : "Expand"}>
               <ActionIcon
+                aria-label={`${isExpanded ? "Collapse" : "Expand"} ${label.toLowerCase()}`}
+                aria-expanded={isExpanded}
                 variant="subtle"
                 size="xs"
                 color="gray"
@@ -93,6 +94,11 @@ export const LogTerminal = forwardRef<HTMLElement, LogTerminalProps>(
           </Group>
         </Group>
 
+        {clipboard.error && (
+          <Text role="status" c="red" size="xs" mb="xs">
+            Clipboard access is unavailable.
+          </Text>
+        )}
         <Code
           ref={ref}
           block

@@ -1,7 +1,10 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
+import Link from "next/link";
+import dynamic from "next/dynamic";
+import { dagAPI, dagHref, runsAPI } from "../../lib/routes";
 import { apiFetch } from "../../lib/apiFetch";
 import { useVisibilityPoll } from "../../lib/useVisibilityPoll";
 import {
@@ -15,112 +18,24 @@ import {
   Grid,
   Skeleton,
   Alert,
-  ActionIcon,
-  Tooltip,
   List,
   Tabs,
   ScrollArea,
-  Switch,
-  useMantineColorScheme,
 } from "@mantine/core";
-import { IconAlertCircle, IconPlayerPlay, IconRefresh } from "@tabler/icons-react";
-import { useRouter } from "next/navigation";
+import { IconAlertCircle, IconRefresh } from "@tabler/icons-react";
 import { PageHeader } from "../../components/ui/PageHeader";
-import { RunsTable, Run } from "../../components/blocks/RunsTable";
-import {
-  ReactFlow,
-  Controls,
-  Background,
-  useNodesState,
-  useEdgesState,
-  Position,
-  MarkerType,
-  Node,
-  Edge,
-  Handle,
-} from "@xyflow/react";
-import "@xyflow/react/dist/style.css";
-import { notifications } from "@mantine/notifications";
-import { layoutTopologyStages } from "../../components/executionTopologyLayout";
-import { projectExecutionTopology } from "../../lib/executionTopology";
-import SyntaxHighlighter from "react-syntax-highlighter";
-import { atomOneDark, atomOneLight } from "react-syntax-highlighter/dist/esm/styles/hljs";
+import { RunsTable } from "../../components/blocks/RunsTable";
+import { TriggerWorkflowButton, WorkflowRowActions } from "../../components/blocks/WorkflowActions";
+import type { ExecutionRuntimeTask } from "../../lib/executionTopology";
+import { fetchRunInspection, inspectionCurrentTasks } from "../../lib/runInspection";
+import { YamlSource } from "../../components/blocks/YamlSource";
 
-// Types
-interface TaskDef {
-  ID: string;
-  Type: string;
-  Command: string;
-  DependsOn: string[];
-  MapOver?: string;
-}
+import type { Dag, Run } from "../../lib/workflows";
 
-interface Dag {
-  ID: string;
-  Schedule: string;
-  Description: string;
-  Tasks: TaskDef[];
-  Paused: boolean;
-}
-
-// Run interface imported from RunsTable
-
-const nodeWidth = 280;
-const nodeHeight = 60;
-
-// Custom node with tooltip
-function DagNodeComponent({
-  data,
-}: {
-  data: { label: string; taskType?: string; command?: string; status?: string };
-}) {
-  return (
-    <Tooltip
-      label={
-        <div>
-          <Text size="xs" fw={600}>
-            {data.label}
-          </Text>
-          {data.taskType && (
-            <Text size="xs" c="dimmed">
-              Type: {data.taskType}
-            </Text>
-          )}
-          {data.command && (
-            <Text size="xs" c="dimmed" lineClamp={2}>
-              Cmd: {data.command}
-            </Text>
-          )}
-          {data.status && (
-            <Text size="xs" c="dimmed">
-              Status: {data.status}
-            </Text>
-          )}
-        </div>
-      }
-      multiline
-      w={250}
-      position="top"
-      openDelay={300}
-    >
-      <div style={{ width: "100%", textAlign: "center", padding: "10px 15px" }}>
-        <Handle
-          type="target"
-          position={Position.Top}
-          style={{ visibility: "hidden", pointerEvents: "none" }}
-        />
-        {data.label}
-        <Handle
-          type="source"
-          position={Position.Bottom}
-          style={{ visibility: "hidden", pointerEvents: "none" }}
-        />
-      </div>
-    </Tooltip>
-  );
-}
-
-const nodeTypes = { dagNode: DagNodeComponent };
+const DagGraph = dynamic(
+  () => import("../../components/blocks/DagGraph").then((module) => module.DagGraph),
+  { ssr: false, loading: () => <Skeleton height={400} /> }
+);
 
 // ---------------------------------------------------------------------------
 // DAG List View (no ?id param)
@@ -128,85 +43,44 @@ const nodeTypes = { dagNode: DagNodeComponent };
 function DagListContent() {
   const [dags, setDags] = useState<Dag[]>([]);
   const [dagErrors, setDagErrors] = useState<Record<string, string>>({});
-  const [triggering, setTriggering] = useState<Record<string, boolean>>({});
-  const [pausing, setPausing] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
-  const router = useRouter();
 
-  const fetchData = async () => {
-    try {
-      setLoading(true);
-      const [dagsRes, errorsRes] = await Promise.all([
-        apiFetch("/api/dags"),
-        apiFetch("/api/dags/errors"),
-      ]);
-      if (dagsRes.ok) setDags(await dagsRes.json());
-      if (errorsRes.ok) setDagErrors((await errorsRes.json()) || {});
-    } catch (err) {
-      console.error("Failed to fetch DAGs", err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useVisibilityPoll(fetchData, 5000);
-
-  const handleTrigger = async (dagID: string) => {
-    setTriggering((prev) => ({ ...prev, [dagID]: true }));
-    try {
-      const res = await apiFetch(`/api/dags/${dagID}/runs`, { method: "POST" });
-      if (res.ok) {
-        const run = await res.json();
-        router.push(`/runs/?id=${run.ID}`);
+  const refresh = useVisibilityPoll({
+    intervalMs: 5000,
+    onPoll: async (signal) => {
+      try {
+        const [dagsRes, errorsRes] = await Promise.all([
+          apiFetch("/api/dags", { signal }),
+          apiFetch("/api/dags/errors", { signal }),
+        ]);
+        const [workflows, errors] = await Promise.all([
+          dagsRes.ok ? dagsRes.json() : undefined,
+          errorsRes.ok ? errorsRes.json() : undefined,
+        ]);
+        if (signal.aborted) return;
+        if (dagsRes.ok) setDags(Array.isArray(workflows) ? workflows : []);
+        if (errorsRes.ok) setDagErrors(errors ?? {});
+      } catch (error) {
+        if (!signal.aborted) console.error("Failed to fetch workflows", error);
+      } finally {
+        if (!signal.aborted) setLoading(false);
       }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setTriggering((prev) => ({ ...prev, [dagID]: false }));
-    }
-  };
+    },
+  });
 
-  const handleTogglePause = async (dagID: string, currentlyPaused: boolean) => {
-    setPausing((prev) => ({ ...prev, [dagID]: true }));
-    // Optimistic update
-    setDags((prev) => prev.map((d) => (d.ID === dagID ? { ...d, Paused: !currentlyPaused } : d)));
-    try {
-      const action = currentlyPaused ? "activate" : "pause";
-      const res = await apiFetch(`/api/dags/${dagID}/${action}`, { method: "POST" });
-      if (!res.ok) {
-        // Revert optimistic update on failure
-        setDags((prev) =>
-          prev.map((d) => (d.ID === dagID ? { ...d, Paused: currentlyPaused } : d))
-        );
-        notifications.show({
-          title: "Action Failed",
-          message: `Could not ${action} ${dagID}.`,
-          color: "red",
-        });
-      } else {
-        notifications.show({
-          title: currentlyPaused ? "Pipeline Activated" : "Pipeline Paused",
-          message: currentlyPaused
-            ? `${dagID} is now active and will run on schedule.`
-            : `${dagID} is paused. Scheduled runs are suspended.`,
-          color: currentlyPaused ? "green" : "yellow",
-        });
-      }
-    } catch (err) {
-      console.error(err);
-      // Revert on error
-      setDags((prev) => prev.map((d) => (d.ID === dagID ? { ...d, Paused: currentlyPaused } : d)));
-    } finally {
-      setPausing((prev) => ({ ...prev, [dagID]: false }));
-    }
+  const onPaused = (id: string, paused: boolean) => {
+    setDags((previous) =>
+      previous.map((dag) => (dag.ID === id ? { ...dag, Paused: paused } : dag))
+    );
+    refresh();
   };
 
   return (
     <>
       <PageHeader
-        title="DAGs"
+        title="Workflows"
         actions={
-          <Button leftSection={<IconRefresh size={16} />} variant="light" onClick={fetchData}>
+          <Button leftSection={<IconRefresh size={16} />} variant="light" onClick={refresh}>
             Refresh
           </Button>
         }
@@ -248,7 +122,7 @@ function DagListContent() {
                     style={{ borderBottom: "2px solid var(--mantine-color-default-border)" }}
                   >
                     <Text size="sm" fw={700}>
-                      Pipeline
+                      Workflow
                     </Text>
                   </Table.Th>
                   <Table.Th
@@ -282,12 +156,11 @@ function DagListContent() {
                 {dags?.map((dag) => (
                   <Table.Tr
                     key={dag.ID}
-                    onClick={() => router.push(`/dags?id=${dag.ID}`)}
                     className="row-hover"
-                    style={{ cursor: "pointer", opacity: dag.Paused ? 0.6 : 1 }}
+                    style={{ opacity: dag.Paused ? 0.6 : 1 }}
                   >
                     <Table.Td>
-                      <Text fw={600} size="sm">
+                      <Text component={Link} href={dagHref(dag.ID)} fw={600} size="sm">
                         {dag.ID}
                       </Text>
                       <Text
@@ -321,46 +194,7 @@ function DagListContent() {
                       </Text>
                     </Table.Td>
                     <Table.Td align="right">
-                      <Group gap="xs" justify="flex-end" wrap="nowrap">
-                        <Tooltip
-                          label={dag.Paused ? "Activate pipeline" : "Pause pipeline"}
-                          position="left"
-                        >
-                          <span
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (!pausing[dag.ID]) handleTogglePause(dag.ID, dag.Paused);
-                            }}
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              cursor: "pointer",
-                            }}
-                          >
-                            <Switch
-                              checked={!dag.Paused}
-                              disabled={pausing[dag.ID]}
-                              size="sm"
-                              color="blue"
-                              readOnly
-                            />
-                          </span>
-                        </Tooltip>
-                        <Tooltip label="Trigger Pipeline" position="left">
-                          <ActionIcon
-                            variant="light"
-                            color="blue"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleTrigger(dag.ID);
-                            }}
-                            loading={triggering[dag.ID]}
-                            disabled={triggering[dag.ID]}
-                          >
-                            <IconPlayerPlay size={16} />
-                          </ActionIcon>
-                        </Tooltip>
-                      </Group>
+                      <WorkflowRowActions dag={dag} onPaused={onPaused} />
                     </Table.Td>
                   </Table.Tr>
                 ))}
@@ -368,7 +202,7 @@ function DagListContent() {
                   <Table.Tr>
                     <Table.Td colSpan={4}>
                       <Text c="dimmed" ta="center" py="md">
-                        No pipelines loaded.
+                        No workflows loaded.
                       </Text>
                     </Table.Td>
                   </Table.Tr>
@@ -385,23 +219,15 @@ function DagListContent() {
 // ---------------------------------------------------------------------------
 // DAG Detail View (?id=... param present)
 // ---------------------------------------------------------------------------
-function DagDetailsContent() {
-  const searchParams = useSearchParams();
-  const id = searchParams.get("id");
-  const router = useRouter();
-  const { colorScheme } = useMantineColorScheme();
-
+function DagDetailsContent({ id }: { id: string }) {
   const [dag, setDag] = useState<Dag | null>(null);
   const [runs, setRuns] = useState<Run[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [triggering, setTriggering] = useState(false);
-  const [dagYAML, setDagYAML] = useState<string | null>(null);
-  const [runtimeTasks, setRuntimeTasks] = useState<
-    { ID: string; TaskID: string; Status: string }[]
-  >([]);
-  const activeDagIDRef = useRef<string | null>(id);
-  const runsRequestGenerationRef = useRef(0);
+  const [dagYAML, setDagYAML] = useState<string | null>();
+  const [tab, setTab] = useState<string | null>("graph");
+  const [overlay, setOverlay] = useState<{ runID: string; tasks: ExecutionRuntimeTask[] }>();
+  const [latestRun, setLatestRun] = useState<Run>();
 
   const [page, setPage] = useState(1);
   const [statusFilter, setStatusFilter] = useState<string | null>("all");
@@ -409,215 +235,106 @@ function DagDetailsContent() {
   const [totalRuns, setTotalRuns] = useState(0);
   const limit = 10;
 
-  // React Flow strict local states
-  const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
-  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
-  const topology = useMemo(
-    () => projectExecutionTopology(dag?.Tasks ?? [], runtimeTasks),
-    [dag, runtimeTasks]
-  );
-
-  useEffect(() => {
-    const definitionByID = new Map(dag?.Tasks.map((task) => [task.ID, task]) ?? []);
-    const projectedNodes: Node[] = topology.nodes.map((node) => {
-      const task = node.definitionId ? definitionByID.get(node.definitionId) : undefined;
-      const status = node.status;
-      let borderColor = "var(--mantine-color-blue-filled)";
-      let background = "var(--node-bg)";
-      let animation = "none";
-      if (status === "success") {
-        borderColor = "var(--mantine-color-green-filled)";
-        background = "rgba(43, 138, 62, 0.1)";
-      } else if (status === "failed") {
-        borderColor = "var(--mantine-color-red-filled)";
-        background = "rgba(224, 49, 49, 0.08)";
-      } else if (status === "running") animation = "pulseBlue 2s infinite";
-      else if (status === "queued" || status === "pending")
-        borderColor = "var(--mantine-color-gray-6)";
-      return {
-        id: node.id,
-        type: "dagNode",
-        data: { label: node.id, taskType: task?.Type, command: task?.Command, status },
-        position: { x: 0, y: 0 },
-        style: {
-          background,
-          color: "var(--node-text)",
-          border: `1px solid ${borderColor}`,
-          borderRadius: "8px",
-          fontSize: "12px",
-          fontWeight: 600,
-          fontFamily: "var(--font-outfit)",
-          width: nodeWidth,
-          wordBreak: "break-word" as const,
-          whiteSpace: "pre-wrap" as const,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          textAlign: "center" as const,
-          animation,
-          transition: "all 0.3s ease",
-        },
-      };
-    });
-    const statusByID = new Map(topology.nodes.map((node) => [node.id, node.status]));
-    const projectedEdges: Edge[] = topology.edges.map((edge) => {
-      const status = statusByID.get(edge.source);
-      const color =
-        status === "success"
-          ? "var(--mantine-color-green-filled)"
-          : status === "failed"
-            ? "var(--mantine-color-red-filled)"
-            : status
-              ? "var(--mantine-color-gray-6)"
-              : "var(--mantine-color-blue-filled)";
-      return {
-        ...edge,
-        animated: runs.some((run) => run.Status === "running"),
-        style: { stroke: color, transition: "stroke 0.3s ease" },
-        markerEnd: { type: MarkerType.ArrowClosed, width: 20, height: 20, color },
-      };
-    });
-    setNodes(layoutTopologyStages(projectedNodes, topology.stages, nodeWidth, nodeHeight));
-    setEdges(projectedEdges);
-  }, [dag, topology, runs, setNodes, setEdges]);
-
   // Responsive graph height based on task count
   const graphHeight = Math.max(400, Math.min(800, (dag?.Tasks?.length || 5) * 100));
 
   useEffect(() => {
-    if (!id) return;
-    activeDagIDRef.current = id;
-    runsRequestGenerationRef.current += 1;
-    setDag(null);
-    setRuntimeTasks([]);
-    setDagYAML(null);
+    const controller = new AbortController();
+    const { signal } = controller;
 
-    // Initial fetch of DAG specific definitions
-    const initializeView = async () => {
-      setLoading(true);
+    async function loadWorkflow() {
       try {
-        const dagsRes = await apiFetch("/api/dags");
-        const allDags: Dag[] = await dagsRes.json();
-        if (activeDagIDRef.current !== id) return;
-
-        const targetDag = allDags.find((d) => d.ID === id);
-        if (!targetDag) {
-          setError(`DAG ${id} not found in memory`);
-          return;
-        }
-
-        setDag(targetDag);
-
-        // Fetch raw YAML source for the Definition tab
-        try {
-          const yamlRes = await apiFetch(`/api/dags/${id}/yaml`);
-          if (yamlRes.ok) {
-            const yaml = await yamlRes.text();
-            if (activeDagIDRef.current === id) setDagYAML(yaml);
-          }
-        } catch {
-          // Non-critical — the graph still works without the YAML
-        }
-      } catch (err) {
-        console.error(err);
-        if (activeDagIDRef.current === id) setError("Failed to load DAG schema from database.");
+        const response = await apiFetch("/api/dags", { signal });
+        if (!response.ok) throw new Error(`Request failed (${response.status})`);
+        const workflows = await response.json();
+        if (signal.aborted) return;
+        const workflow = Array.isArray(workflows)
+          ? workflows.find((candidate: Dag) => candidate.ID === id)
+          : undefined;
+        if (workflow) setDag(workflow);
+        else setError(`Workflow ${id} was not found.`);
+      } catch {
+        if (!signal.aborted) setError("Could not load this workflow.");
       } finally {
-        if (activeDagIDRef.current === id) setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
-    };
-
-    initializeView();
+    }
+    void loadWorkflow();
+    return () => controller.abort();
   }, [id]);
 
-  // Periodic fetching runs list to sync paginated data
-  const fetchRuns = useCallback(async () => {
-    if (!id) return;
-    const requestedID = id;
-    const requestGeneration = ++runsRequestGenerationRef.current;
-    const isCurrentRequest = () =>
-      activeDagIDRef.current === requestedID &&
-      runsRequestGenerationRef.current === requestGeneration;
-    try {
-      const url = `/api/runs?page=${page}&limit=${limit}&dag_id=${id}&status=${statusFilter || "all"}&trigger=${triggerFilter || "all"}`;
-      const runsRes = await apiFetch(url);
-      if (!isCurrentRequest()) return;
-      if (runsRes.ok) {
-        const runsData = await runsRes.json();
-        if (!isCurrentRequest()) return;
-        setRuns(runsData.data || []);
-        setTotalRuns(runsData.total || 0);
+  useEffect(() => {
+    if (tab !== "definition" || dagYAML !== undefined) return;
+    const controller = new AbortController();
+    const { signal } = controller;
 
-        // --- Live Physics-Based Visualizer Sync ---
-        const rData = runsData.data || [];
-        let targetRun = rData.find((r: Run) => r.Status === "running");
-        if (!targetRun && rData.length > 0) {
-          targetRun = rData[0]; // Fall back to most recent run if nothing is running
-        }
-
-        if (targetRun) {
-          const tasksRes = await apiFetch(`/api/runs/${targetRun.ID}/tasks`);
-          if (!isCurrentRequest()) return;
-          if (tasksRes.ok) {
-            const tasksData = await tasksRes.json();
-            if (isCurrentRequest()) setRuntimeTasks(tasksData);
-          } else if (isCurrentRequest()) setRuntimeTasks([]);
-        } else if (isCurrentRequest()) setRuntimeTasks([]);
-      } else {
-        if (isCurrentRequest()) {
-          setRuns([]);
-          setTotalRuns(0);
-          setRuntimeTasks([]);
-        }
+    async function loadYAML() {
+      try {
+        const response = await apiFetch(`${dagAPI(id)}/yaml`, { signal });
+        const source = response.ok ? await response.text() : null;
+        if (!signal.aborted) setDagYAML(source);
+      } catch {
+        if (!signal.aborted) setDagYAML(null);
       }
-    } catch (err) {
-      console.error("Failed to query runs", err);
-      if (isCurrentRequest()) setRuntimeTasks([]);
     }
-  }, [id, page, statusFilter, triggerFilter]);
+    void loadYAML();
+    return () => controller.abort();
+  }, [id, tab, dagYAML]);
 
-  useVisibilityPoll(fetchRuns, 5000, [fetchRuns]);
+  const runsURL = runsAPI({ page, limit, dagFilter: id, statusFilter, triggerFilter });
+  const unfiltered = page === 1 && statusFilter === "all" && triggerFilter === "all";
+  const refreshRuns = useVisibilityPoll({
+    enabled: dag !== null,
+    requestKey: runsURL,
+    intervalMs: 5000,
+    onPoll: async (signal) => {
+      async function loadRuns(url: string) {
+        const response = await apiFetch(url, { signal });
+        if (!response.ok) throw new Error(`Request failed (${response.status})`);
+        const result = await response.json();
+        return {
+          runs: (Array.isArray(result.data) ? result.data : []) as Run[],
+          total: result.total ?? 0,
+        };
+      }
 
-  const handleTrigger = async () => {
-    if (!id) return;
-    setTriggering(true);
-    try {
-      const res = await apiFetch(`/api/dags/${id}/runs`, { method: "POST" });
-      if (res.ok) {
-        const run = await res.json();
-        router.push(`/runs/?id=${run.ID}`);
-      } else {
-        notifications.show({
-          title: "Trigger Failed",
-          message: `Failed to enqueue manual run for ${id}.`,
-          color: "red",
+      try {
+        const pageRequest = loadRuns(runsURL);
+        const latestRequest = unfiltered
+          ? pageRequest
+          : loadRuns(runsAPI({ page: 1, limit: 1, dagFilter: id }));
+        const [history, latest] = await Promise.all([pageRequest, latestRequest]);
+        if (signal.aborted) return;
+        const newest = latest.runs[0];
+        setRuns(history.runs);
+        setTotalRuns(history.total);
+        setLatestRun(newest);
+        if (!newest) return;
+
+        const inspection = await fetchRunInspection(newest.ID, apiFetch, signal);
+        if (signal.aborted) return;
+        setOverlay({
+          runID: newest.ID,
+          tasks: inspectionCurrentTasks(inspection).map((task) => ({
+            ID: task.current_attempt.id,
+            TaskID: task.id,
+            Status: task.current_attempt.status,
+            InspectionKind: task.kind,
+            ParentID: task.parent_id,
+          })),
         });
+      } catch (error) {
+        if (!signal.aborted) console.error("Could not refresh workflow activity", error);
       }
-    } catch (err) {
-      console.error(err);
-      notifications.show({
-        title: "Network Error",
-        message: "Could not communicate with the API.",
-        color: "red",
-      });
-    } finally {
-      setTriggering(false);
-    }
-  };
-
-  if (!id) {
-    return (
-      <Alert color="red" title="Error">
-        No DAG ID provided in URL parameters.
-      </Alert>
-    );
-  }
+    },
+  });
 
   return (
     <>
       <PageHeader
-        title={id as string}
+        title={id}
         showBack
-        backTo="/dags"
+        backTo="/dags/"
         badge={
           <Group gap="xs">
             {dag && (
@@ -625,7 +342,7 @@ function DagDetailsContent() {
                 {dag.Schedule}
               </Badge>
             )}
-            {runs.some((r) => r.Status === "running") && (
+            {latestRun?.Status === "running" && (
               <Badge
                 variant="filled"
                 color="red"
@@ -642,21 +359,11 @@ function DagDetailsContent() {
           </Group>
         }
         subtitle={dag?.Description}
-        actions={
-          dag ? (
-            <Button
-              leftSection={<IconPlayerPlay size={16} />}
-              onClick={handleTrigger}
-              loading={triggering}
-            >
-              Trigger Pipeline
-            </Button>
-          ) : undefined
-        }
+        actions={dag ? <TriggerWorkflowButton id={id} /> : undefined}
       />
 
       {error ? (
-        <Alert variant="light" color="red" title="DAG Unloadable" icon={<IconAlertCircle />}>
+        <Alert variant="light" color="red" title="Workflow Unavailable" icon={<IconAlertCircle />}>
           {error}
         </Alert>
       ) : loading ? (
@@ -678,85 +385,34 @@ function DagDetailsContent() {
               onStatusFilterChange={setStatusFilter}
               triggerFilter={triggerFilter}
               onTriggerFilterChange={setTriggerFilter}
-              onRunKilled={fetchRuns}
+              onRunKilled={refreshRuns}
             />
           </Grid.Col>
           <Grid.Col span={{ base: 12, lg: 5 }}>
-            <Tabs defaultValue="graph" variant="outline">
+            <Tabs value={tab} onChange={setTab} variant="outline">
               <Tabs.List mb="md">
-                <Tabs.Tab value="graph">Pipeline Graph</Tabs.Tab>
+                <Tabs.Tab value="graph">Workflow Graph</Tabs.Tab>
                 <Tabs.Tab value="definition">Definition</Tabs.Tab>
               </Tabs.List>
               <Tabs.Panel value="graph">
-                <Card style={{ height: `${graphHeight}px`, position: "relative" }} p="0">
-                  <ReactFlow
-                    nodes={nodes}
-                    edges={edges}
-                    onNodesChange={onNodesChange}
-                    onEdgesChange={onEdgesChange}
-                    nodeTypes={nodeTypes}
-                    fitView
-                    attributionPosition="bottom-right"
-                  >
-                    <Background color="var(--graph-grid)" gap={16} />
-                    <Controls />
-                  </ReactFlow>
-                  {/* Graph Legend */}
-                  <Group
-                    gap={4}
-                    style={{
-                      position: "absolute",
-                      top: 6,
-                      left: 6,
-                      zIndex: 5,
-                      backgroundColor: "var(--panel-bg)",
-                      border: "1px solid var(--mantine-color-default-border)",
-                      borderRadius: "var(--mantine-radius-sm)",
-                      padding: "3px 8px",
-                      opacity: 0.85,
-                    }}
-                  >
-                    <Text size="10px" fw={600} c="dimmed">
-                      Legend
-                    </Text>
-                    <Badge size="xs" color="blue" variant="light" style={{ fontSize: 9 }}>
-                      Default
-                    </Badge>
-                    <Badge size="xs" color="green" variant="light" style={{ fontSize: 9 }}>
-                      Success
-                    </Badge>
-                    <Badge size="xs" color="red" variant="light" style={{ fontSize: 9 }}>
-                      Failed
-                    </Badge>
-                    <Badge size="xs" color="blue" variant="filled" style={{ fontSize: 9 }}>
-                      Running
-                    </Badge>
-                    <Badge size="xs" color="gray" variant="light" style={{ fontSize: 9 }}>
-                      Pending
-                    </Badge>
-                  </Group>
-                </Card>
+                {dag && (
+                  <DagGraph
+                    definitions={dag.Tasks ?? []}
+                    runtimeTasks={overlay && overlay.runID === latestRun?.ID ? overlay.tasks : []}
+                    height={graphHeight}
+                  />
+                )}
               </Tabs.Panel>
               <Tabs.Panel value="definition">
                 <Card p="0" style={{ height: `${graphHeight}px`, overflow: "hidden" }}>
                   <ScrollArea h={`${graphHeight}px`}>
                     {dagYAML ? (
-                      <SyntaxHighlighter
-                        language="yaml"
-                        style={colorScheme === "dark" ? atomOneDark : atomOneLight}
-                        customStyle={{
-                          margin: 0,
-                          padding: "16px",
-                          background: "transparent",
-                          fontSize: "12px",
-                          lineHeight: 1.7,
-                        }}
-                      >
-                        {dagYAML}
-                      </SyntaxHighlighter>
+                      <YamlSource source={dagYAML} />
                     ) : (
                       <Text c="dimmed" size="sm" p="md">
-                        YAML source not available.
+                        {dagYAML === undefined
+                          ? "Loading definition…"
+                          : "YAML source not available."}
                       </Text>
                     )}
                   </ScrollArea>
@@ -776,7 +432,7 @@ function DagDetailsContent() {
 function DagsPageContent() {
   const searchParams = useSearchParams();
   const id = searchParams.get("id");
-  return id ? <DagDetailsContent /> : <DagListContent />;
+  return id ? <DagDetailsContent key={id} id={id} /> : <DagListContent />;
 }
 
 export default function DagDetails() {

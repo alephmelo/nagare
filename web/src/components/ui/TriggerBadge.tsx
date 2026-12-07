@@ -1,63 +1,28 @@
 import { Badge, MantineSize } from "@mantine/core";
-import { IconUser, IconRobot, IconActivity } from "@tabler/icons-react";
+import { IconUser, IconRobot, IconActivity, IconWebhook } from "@tabler/icons-react";
 
-interface TriggerBadgeProps {
-  trigger: string;
-  size?: MantineSize;
-}
+const TRIGGERS = new Map([
+  ["manual", { label: "Manual", color: "blue", icon: IconUser }],
+  ["scheduled", { label: "Scheduled", color: "teal", icon: IconRobot }],
+  ["triggered", { label: "Triggered", color: "violet", icon: IconActivity }],
+  ["webhook", { label: "Webhook", color: "cyan", icon: IconWebhook }],
+]);
 
-export function TriggerBadge({ trigger, size = "sm" }: TriggerBadgeProps) {
-  const t = trigger.toLowerCase();
+export const triggerOptions = Array.from(TRIGGERS, ([value, { label }]) => ({ value, label }));
 
-  if (t === "manual") {
-    return (
-      <Badge
-        variant="outline"
-        color="blue"
-        size={size}
-        radius="xl"
-        leftSection={
-          <IconUser size={12} style={{ display: "flex", alignItems: "center", marginTop: "2px" }} />
-        }
-      >
-        Manual
-      </Badge>
-    );
-  }
-
-  if (t === "scheduled") {
-    return (
-      <Badge
-        variant="outline"
-        color="teal"
-        size={size}
-        radius="xl"
-        leftSection={
-          <IconRobot
-            size={12}
-            style={{ display: "flex", alignItems: "center", marginTop: "2px" }}
-          />
-        }
-      >
-        Scheduled
-      </Badge>
-    );
-  }
-
+export function TriggerBadge({ trigger, size = "sm" }: { trigger: string; size?: MantineSize }) {
+  const {
+    label,
+    color,
+    icon: Icon,
+  } = TRIGGERS.get(trigger.toLowerCase()) ?? {
+    label: trigger || "Unknown",
+    color: "gray",
+    icon: IconActivity,
+  };
   return (
-    <Badge
-      variant="outline"
-      color="violet"
-      size={size}
-      radius="xl"
-      leftSection={
-        <IconActivity
-          size={12}
-          style={{ display: "flex", alignItems: "center", marginTop: "2px" }}
-        />
-      }
-    >
-      Triggered
+    <Badge variant="outline" color={color} size={size} radius="xl" leftSection={<Icon size={12} />}>
+      {label}
     </Badge>
   );
 }

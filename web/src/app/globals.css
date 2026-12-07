@@ -1,36 +1,50 @@
 :root[data-mantine-color-scheme="dark"] {
   --mantine-color-body: #0a0a0a;
   --panel-bg: #141414;
-  --panel-hover: #1f1f1f;
   --border-color: rgba(255, 255, 255, 0.1);
   --log-bg: #0b0f19;
-  --log-text-success: var(--mantine-color-green-4);
   --log-text-failed: var(--mantine-color-red-4);
   --log-text-default: #d1d5db;
   --log-border: var(--mantine-color-dark-4);
   --node-bg: var(--mantine-color-dark-6);
   --node-text: #ffffff;
   --graph-grid: var(--mantine-color-dark-4);
+  --yaml-key: var(--mantine-color-cyan-3);
 }
 
 :root[data-mantine-color-scheme="light"] {
   --mantine-color-body: #f8fafc;
   --panel-bg: #ffffff;
-  --panel-hover: #f1f5f9;
   --border-color: rgba(0, 0, 0, 0.08);
   --log-bg: #f3f4f6;
-  --log-text-success: var(--mantine-color-green-8);
   --log-text-failed: var(--mantine-color-red-8);
   --log-text-default: #1f2937;
   --log-border: var(--mantine-color-gray-3);
   --node-bg: #ffffff;
   --node-text: var(--mantine-color-dark-7);
   --graph-grid: var(--mantine-color-gray-3);
+  --yaml-key: var(--mantine-color-blue-9);
 }
 
 body {
   transition: background-color 0.15s ease;
   background-color: var(--mantine-color-body);
+}
+
+.yaml-source {
+  margin: 0;
+  padding: 1rem;
+  font-family: var(--mantine-font-family-monospace);
+  font-size: 0.75rem;
+  line-height: 1.7;
+}
+
+.yaml-key {
+  color: var(--yaml-key);
+}
+
+.yaml-comment {
+  color: var(--mantine-color-dimmed);
 }
 
 /* ------------------------------------------------------------------ */
@@ -105,20 +119,6 @@ body {
   }
   100% {
     box-shadow: 0 0 0 0 rgba(224, 49, 49, 0);
-  }
-}
-
-@keyframes shakeRedAlert {
-  0%,
-  100% {
-    transform: translateX(0);
-    box-shadow: 0 0 12px 3px rgba(224, 49, 49, 0.35);
-  }
-  25% {
-    transform: translateX(-2px);
-  }
-  75% {
-    transform: translateX(2px);
   }
 }
 

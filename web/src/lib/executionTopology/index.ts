@@ -36,15 +36,18 @@ const childMatch = (id: string) => id.match(/^(.*)\[(\d+)\]$/);
 
 export function projectExecutionTopology<T extends ExecutionRuntimeTask>(
   definitions: readonly ExecutionDefinition[],
-  runtimeTasks: readonly T[] = []
+  runtimeTasks: readonly T[] | null = []
 ): ExecutionTopology<T> {
   const mappedDefinitionIds = new Set(
     definitions.filter((definition) => definition.MapOver).map((definition) => definition.ID)
   );
   const latestRuntime = new Map<string, T>();
   const runtimeOrder = new Map<string, number>();
-  runtimeTasks.forEach((task, index) => runtimeOrder.set(task.TaskID, index));
-  for (const task of runtimeTasks) latestRuntime.set(task.TaskID, task);
+  const runtime = Array.isArray(runtimeTasks) ? (runtimeTasks as readonly T[]) : [];
+  runtime.forEach((task, index) => {
+    runtimeOrder.set(task.TaskID, index);
+    latestRuntime.set(task.TaskID, task);
+  });
 
   const children = new Map<string, T[]>();
   for (const task of latestRuntime.values()) {
@@ -126,10 +129,10 @@ export function projectExecutionTopology<T extends ExecutionRuntimeTask>(
       for (const source of expand(dependency)) {
         for (const target of expand(definition.ID)) {
           if (!renderedIds.has(source) || !renderedIds.has(target) || source === target) continue;
-          const key = `${source}->${target}`;
+          const key = `e:${encodeURIComponent(source)}->${encodeURIComponent(target)}`;
           if (edgeKeys.has(key)) continue;
           edgeKeys.add(key);
-          edges.push({ id: `e-${source}-${target}`, source, target });
+          edges.push({ id: key, source, target });
         }
       }
     }
