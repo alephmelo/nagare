@@ -5,26 +5,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 )
 
-// captureStdout temporarily redirects os.Stdout to capture everything printed
-// during the execution of function f.
-func captureStdout(f func() error) (string, error) {
-	oldStdout := os.Stdout
-	r, w, _ := os.Pipe()
-	os.Stdout = w
-
-	err := f()
-
-	w.Close()
-	os.Stdout = oldStdout
-
+func captureOutput(f func(io.Writer) error) (string, error) {
 	var buf bytes.Buffer
-	io.Copy(&buf, r) //nolint:errcheck // safe in test
-
+	err := f(&buf)
 	return buf.String(), err
 }
 
@@ -65,12 +52,12 @@ func TestListCommands_TableOutput(t *testing.T) {
 
 	tests := []struct {
 		name     string
-		run      func() error
+		run      func(out io.Writer) error
 		wantText []string // Substrings we expect to see in formatted stdOut
 	}{
 		{
 			name: "dags command",
-			run:  func() error { return cmdDags(client, false) },
+			run:  func(out io.Writer) error { return cmdDags(client, out, false) },
 			wantText: []string{
 				"DAG ID", "SCHEDULE", "TASKS", "STATUS",
 				"dag_1", "@daily", "1", "active",
@@ -78,7 +65,7 @@ func TestListCommands_TableOutput(t *testing.T) {
 		},
 		{
 			name: "runs command",
-			run:  func() error { return cmdRuns(client, "", "", 10, false) },
+			run:  func(out io.Writer) error { return cmdRuns(client, out, "", "", 10, false) },
 			wantText: []string{
 				"RUN ID", "DAG", "STATUS", "TRIGGER", "CREATED",
 				"run_1", "dag_1", "success", "manual", "2023-01-01",
@@ -87,7 +74,7 @@ func TestListCommands_TableOutput(t *testing.T) {
 		},
 		{
 			name: "tasks command",
-			run:  func() error { return cmdTasks(client, "run_1", false) },
+			run:  func(out io.Writer) error { return cmdTasks(client, out, "run_1", false) },
 			wantText: []string{
 				"INSTANCE ID", "TASK", "STATUS", "ATTEMPT", "COMMAND",
 				"run_1_t1", "t1", "running", "1", "echo hello",
@@ -95,7 +82,7 @@ func TestListCommands_TableOutput(t *testing.T) {
 		},
 		{
 			name: "workers command",
-			run:  func() error { return cmdWorkers(client, false) },
+			run:  func(out io.Writer) error { return cmdWorkers(client, out, false) },
 			wantText: []string{
 				"WORKER ID", "HOSTNAME", "POOLS", "STATUS", "TASKS",
 				"w1", "host1", "default", "active", "1/4",
@@ -103,7 +90,7 @@ func TestListCommands_TableOutput(t *testing.T) {
 		},
 		{
 			name: "stats command",
-			run:  func() error { return cmdStats(client, false) },
+			run:  func(out io.Writer) error { return cmdStats(client, out, false) },
 			wantText: []string{
 				"active_runs", "5",
 				"total_runs", "100",
@@ -113,7 +100,7 @@ func TestListCommands_TableOutput(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, err := captureStdout(tt.run)
+			out, err := captureOutput(tt.run)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -136,8 +123,8 @@ func TestListCommands_JSONOutput(t *testing.T) {
 
 	client := NewClient(ts.URL, "")
 
-	out, err := captureStdout(func() error {
-		return cmdDags(client, true)
+	out, err := captureOutput(func(out io.Writer) error {
+		return cmdDags(client, out, true)
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -175,44 +162,44 @@ func TestActionCommands(t *testing.T) {
 
 	tests := []struct {
 		name     string
-		run      func() error
+		run      func(out io.Writer) error
 		wantText string // Substring we expect to see
 	}{
 		{
 			name:     "trigger",
-			run:      func() error { return cmdTrigger(client, "my_dag", false) },
+			run:      func(out io.Writer) error { return cmdTrigger(client, out, "my_dag", "", false) },
 			wantText: "Triggered DAG my_dag → run new_run_123",
 		},
 		{
 			name:     "pause",
-			run:      func() error { return cmdPause(client, "my_dag") },
+			run:      func(out io.Writer) error { return cmdPause(client, out, "my_dag") },
 			wantText: "Paused DAG my_dag",
 		},
 		{
 			name:     "activate",
-			run:      func() error { return cmdActivate(client, "my_dag") },
+			run:      func(out io.Writer) error { return cmdActivate(client, out, "my_dag") },
 			wantText: "Activated DAG my_dag",
 		},
 		{
 			name:     "kill run",
-			run:      func() error { return cmdKillRun(client, "my_run") },
+			run:      func(out io.Writer) error { return cmdKillRun(client, out, "my_run") },
 			wantText: "Killed run my_run",
 		},
 		{
 			name:     "kill task",
-			run:      func() error { return cmdKillTask(client, "my_run", "my_task") },
+			run:      func(out io.Writer) error { return cmdKillTask(client, out, "my_run", "my_task") },
 			wantText: "Killed task my_task in run my_run",
 		},
 		{
 			name:     "retry task",
-			run:      func() error { return cmdRetry(client, "my_run", "my_task") },
+			run:      func(out io.Writer) error { return cmdRetry(client, out, "my_run", "my_task") },
 			wantText: "Queued retry for task my_task in run my_run",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, err := captureStdout(tt.run)
+			out, err := captureOutput(tt.run)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -227,16 +214,16 @@ func TestCmdLogs(t *testing.T) {
 	ts := setupMockServer(map[string]http.HandlerFunc{
 		"GET /api/runs/my_run/tasks/my_task/logs": func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
-			w.Write([]byte("data: first log line\n\n"))   //nolint:errcheck
-			w.Write([]byte("data: second log line\n\n"))  //nolint:errcheck
+			w.Write([]byte("data: first log line\n\n"))  //nolint:errcheck
+			w.Write([]byte("data: second log line\n\n")) //nolint:errcheck
 			w.Write([]byte("data: stream complete\n\n")) //nolint:errcheck
 		},
 	})
 	defer ts.Close()
 	client := NewClient(ts.URL, "")
 
-	out, err := captureStdout(func() error {
-		return cmdLogs(client, "my_run", "my_task")
+	out, err := captureOutput(func(out io.Writer) error {
+		return cmdLogs(client, out, "my_run", "my_task")
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -246,6 +233,33 @@ func TestCmdLogs(t *testing.T) {
 	for _, expected := range expectedLines {
 		if !strings.Contains(out, expected) {
 			t.Errorf("expected line %q not found in output: \n%s", expected, out)
+		}
+	}
+}
+
+func TestRunCLIHandlesInterspersedFlagsAndEscapesPathSegments(t *testing.T) {
+	ts := setupMockServer(map[string]http.HandlerFunc{
+		"GET /api/runs/{id}": func(w http.ResponseWriter, r *http.Request) {
+			if r.PathValue("id") != "run #42" || r.Header.Get("Authorization") != "Bearer sample-key" {
+				t.Errorf("run request used id %q and unexpected credentials", r.PathValue("id"))
+			}
+			_, _ = w.Write([]byte(`{"ID":"run #42"}`))
+		},
+		"GET /api/runs": func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("dag_id") != "first & second" || r.URL.Query().Get("limit") != "2" {
+				t.Errorf("query = %s", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(`{"data":[],"total":0}`))
+		},
+	})
+	defer ts.Close()
+	for _, args := range [][]string{
+		{"run", "--api", ts.URL, "run #42", "--api-key", "sample-key", "--json"},
+		{"runs", "--api=" + ts.URL, "--dag", "first & second", "--limit", "2", "--json"},
+	} {
+		var out, stderr bytes.Buffer
+		if err := run(args, &out, &stderr); err != nil || out.Len() == 0 {
+			t.Fatalf("CLI failed: %v, %s", err, stderr.String())
 		}
 	}
 }

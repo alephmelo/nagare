@@ -61,6 +61,13 @@ func (c *Client) Post(path string, body interface{}) ([]byte, error) {
 // StreamSSE connects to an SSE endpoint and calls handler for each data line.
 // It blocks until the stream ends or an error occurs.
 func (c *Client) StreamSSE(path string, handler func(line string)) error {
+	return c.streamSSE(path, func(line string) error {
+		handler(line)
+		return nil
+	})
+}
+
+func (c *Client) streamSSE(path string, handler func(string) error) error {
 	req, err := http.NewRequest(http.MethodGet, c.BaseURL+path, nil)
 	if err != nil {
 		return err
@@ -69,7 +76,8 @@ func (c *Client) StreamSSE(path string, handler func(line string)) error {
 	req.Header.Set("Accept", "text/event-stream")
 
 	// Use a client without timeout for long-lived streams.
-	streamClient := &http.Client{}
+	streamClient := *c.HTTP
+	streamClient.Timeout = 0
 	resp, err := streamClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("connecting to log stream: %w", err)
@@ -82,10 +90,30 @@ func (c *Client) StreamSSE(path string, handler func(line string)) error {
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64<<10), (4<<20)+16)
+	var lines []string
+	var event string
 	for scanner.Scan() {
 		line := scanner.Text()
-		if strings.HasPrefix(line, "data: ") {
-			handler(strings.TrimPrefix(line, "data: "))
+		if line == "" {
+			if event == "done" {
+				return nil
+			}
+			if len(lines) > 0 && (event == "" || event == "message") {
+				if err := handler(strings.Join(lines, "\n")); err != nil {
+					return err
+				}
+			}
+			clear(lines)
+			lines = lines[:0]
+			event = ""
+			continue
+		}
+		if kind, ok := strings.CutPrefix(line, "event:"); ok {
+			event = strings.TrimPrefix(kind, " ")
+		}
+		if data, ok := strings.CutPrefix(line, "data:"); ok {
+			lines = append(lines, strings.TrimPrefix(data, " "))
 		}
 	}
 	return scanner.Err()
