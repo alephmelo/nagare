@@ -16,7 +16,7 @@ Read [references/operations.md](references/operations.md) before operating or re
 3. Before execution, require the control files to be committed and tracked. Run `scripts/nagare-swarm validate --ready`.
 4. Start the scheduler with `scripts/nagare-swarm start`.
 5. Trigger once with `scripts/nagare-swarm trigger`. A retrigger resumes the active state and short-circuits completed stages.
-6. Authenticate the UI before triggering, then monitor at `http://127.0.0.1:18080`; the API key is sealed after launch. Use `status` for local runner state. Keep working until the run either creates its local result branch or reaches a concrete failed gate.
+6. Authenticate the UI before triggering and monitor it on the configured loopback port. The launcher removes the API key file after launch. Use `status` for local runner state or supply the launch key for authenticated CLI commands. Keep working until the run creates its local result branch or reaches a concrete failed gate.
 7. Do not push, open a pull request, tag, deploy, merge, or switch the primary checkout unless the user separately asks.
 
 ## Enforcement boundary
@@ -31,6 +31,6 @@ The runner is authoritative. Every implementation task gets:
 - local commits made by the runner, then wave-by-wave cherry-pick integration;
 - full repository checks before progression.
 
-Treat project hooks as early feedback only. Never use approval/sandbox or hook-trust bypass flags.
+The pinned stop hook provides early feedback. The runner verifies Git metadata and committed changes independently of the hook. Keep approval, sandbox, and hook trust checks enabled.
 
 If a gate fails, preserve its worktree and artifacts. Report the failing task, check, worktree, and safe recovery action; do not silently weaken the gate.

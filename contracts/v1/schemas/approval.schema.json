@@ -7,7 +7,7 @@
   "required": [
     "schema_version",
     "id",
-    "proposal_digest",
+    "target_kind",
     "actor",
     "decision",
     "granted_capabilities",
@@ -22,7 +22,13 @@
     "id": {
       "$ref": "common.schema.json#/$defs/identifier"
     },
+    "target_kind": {
+      "enum": ["proposal", "delivery"]
+    },
     "proposal_digest": {
+      "$ref": "common.schema.json#/$defs/digest"
+    },
+    "delivery_digest": {
       "$ref": "common.schema.json#/$defs/digest"
     },
     "actor": {
@@ -45,9 +51,18 @@
       "$ref": "common.schema.json#/$defs/timestamp"
     },
     "idempotency_key": {
-      "type": "string",
-      "minLength": 8,
-      "maxLength": 255
+      "$ref": "common.schema.json#/$defs/idempotency_key"
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"decision": {"const": "rejected"}}},
+      "then": {"properties": {"granted_capabilities": {"maxItems": 0}}}
+    },
+    {
+      "if": {"properties": {"target_kind": {"const": "proposal"}}},
+      "then": {"required": ["proposal_digest"], "not": {"required": ["delivery_digest"]}},
+      "else": {"required": ["delivery_digest"], "not": {"required": ["proposal_digest"]}}
+    }
+  ]
 }

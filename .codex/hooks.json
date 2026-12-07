@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"$(git rev-parse --show-toplevel)/.codex/hooks/swarm-stop-check.mjs\"",
+            "command": "if [ -n \"$SWARM_TASK_ID\" ] && [ -n \"$SWARM_STOP_CHECK_SCRIPT\" ]; then exec node \"$SWARM_STOP_CHECK_SCRIPT\"; fi",
             "timeout": 30,
             "statusMessage": "Checking swarm task boundaries"
           }

@@ -19,10 +19,10 @@ build:
 	@echo "Building UI..."
 	cd web && npm run build
 	@echo "Building Go binary..."
-	go build -o nagare .
+	CGO_ENABLED=1 go build -tags frontend -o nagare .
 
-# Build the worker Docker image (requires the nagare binary to exist first)
-docker-build: build
+# Build the worker image from source.
+docker-build:
 	@echo "Building worker Docker image..."
 	docker build -t nagare:latest -f Dockerfile.worker .
 

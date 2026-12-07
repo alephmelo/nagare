@@ -26,9 +26,7 @@
       "$ref": "common.schema.json#/$defs/identifier"
     },
     "media_type": {
-      "type": "string",
-      "minLength": 3,
-      "maxLength": 255
+      "$ref": "common.schema.json#/$defs/media_type"
     },
     "digest": {
       "$ref": "common.schema.json#/$defs/digest"
@@ -44,10 +42,10 @@
       "required": ["run_id", "task_attempt_id"],
       "properties": {
         "run_id": {
-          "$ref": "common.schema.json#/$defs/identifier"
+          "$ref": "common.schema.json#/$defs/core_identifier"
         },
         "task_attempt_id": {
-          "$ref": "common.schema.json#/$defs/identifier"
+          "$ref": "common.schema.json#/$defs/core_identifier"
         },
         "assignment_id": {
           "$ref": "common.schema.json#/$defs/identifier"
@@ -84,6 +82,7 @@
             "uri": {
               "type": "string",
               "format": "uri",
+              "pattern": "^(?:artifact|fixture)://[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*(?:/[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)*$",
               "maxLength": 2048
             }
           }
@@ -92,9 +91,14 @@
     },
     "metadata": {
       "type": "object",
+      "maxProperties": 32,
+      "propertyNames": {"minLength": 1, "maxLength": 64},
       "additionalProperties": {
-        "type": ["string", "number", "integer", "boolean", "null"]
+        "type": ["string", "number", "boolean", "null"],
+        "maxLength": 4096
       }
     }
-  }
+  },
+  "if": {"properties": {"location": {"properties": {"kind": {"const": "inline"}}}}},
+  "then": {"properties": {"size_bytes": {"maximum": 1048576}}}
 }

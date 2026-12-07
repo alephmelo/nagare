@@ -10,21 +10,27 @@
       "name": "dataset",
       "access": "read",
       "constraints": {
-        "datasets": ["binary-classification-v1"]
+        "datasets": [
+          "binary-classification-v1"
+        ]
       }
     },
     {
       "name": "workspace",
       "access": "write",
       "constraints": {
-        "paths": ["fixture-output/ml-experiment/"]
+        "paths": [
+          "fixture-output/ml-experiment/"
+        ]
       }
     },
     {
       "name": "process",
       "access": "execute",
       "constraints": {
-        "commands": ["python -m fixture.evaluate"]
+        "commands": [
+          "python -m fixture.evaluate"
+        ]
       }
     }
   ],

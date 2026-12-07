@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useVisibilityPoll } from "../../lib/useVisibilityPoll";
 import {
   Title,
@@ -26,10 +26,12 @@ import {
   IconInfoCircle,
 } from "@tabler/icons-react";
 import { apiFetch } from "../../lib/apiFetch";
+import { PageHeader } from "../../components/ui/PageHeader";
+import { formatElapsed } from "../../lib/format";
 
 interface WorkerInfo {
   worker_id: string;
-  pools: string[];
+  pools: string[] | null;
   hostname: string;
   max_tasks: number;
   last_seen: string;
@@ -37,10 +39,7 @@ interface WorkerInfo {
 }
 
 function timeSince(dateStr: string): string {
-  const diff = Math.floor((Date.now() - new Date(dateStr).getTime()) / 1000);
-  if (diff < 60) return `${diff}s ago`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  return `${Math.floor(diff / 3600)}h ago`;
+  return `${formatElapsed((Date.now() - new Date(dateStr).getTime()) / 1000)} ago`;
 }
 
 export default function WorkersPage() {
@@ -48,41 +47,45 @@ export default function WorkersPage() {
   const [loading, setLoading] = useState(true);
   const [notAvailable, setNotAvailable] = useState(false);
 
-  const fetchWorkers = async () => {
-    try {
-      setLoading(true);
-      const res = await apiFetch("/api/workers");
-      if (res.status === 404) {
-        setNotAvailable(true);
-        return;
-      }
-      if (res.ok) {
-        const data = await res.json();
-        setWorkers(data || []);
+  const refresh = useVisibilityPoll({
+    enabled: !notAvailable,
+    intervalMs: 5000,
+    onPoll: async (signal) => {
+      try {
+        const response = await apiFetch("/api/workers", { signal });
+        if (signal.aborted) return;
+        if (response.status === 404) {
+          setNotAvailable(true);
+          return;
+        }
+        if (!response.ok) return;
+        const data = await response.json();
+        if (signal.aborted) return;
+        setWorkers(Array.isArray(data) ? data : []);
         setNotAvailable(false);
+      } catch (error) {
+        if (!signal.aborted) console.error("Failed to fetch workers", error);
+      } finally {
+        if (!signal.aborted) setLoading(false);
       }
-    } catch (err) {
-      console.error("Failed to fetch workers", err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useVisibilityPoll(fetchWorkers, 5000);
+    },
+  });
 
   const online = workers.filter((w) => w.status === "online");
   const offline = workers.filter((w) => w.status === "offline");
   const totalCapacity = online.reduce((sum, w) => sum + w.max_tasks, 0);
-  const allPools = Array.from(new Set(workers.flatMap((w) => w.pools)));
+  const allPools = Array.from(new Set(workers.flatMap((w) => w.pools ?? [])));
 
   return (
     <>
-      <Group justify="space-between" mb="xl">
-        <Title order={2}>Workers</Title>
-        <Button leftSection={<IconRefresh size={16} />} variant="light" onClick={fetchWorkers}>
-          Refresh
-        </Button>
-      </Group>
+      <PageHeader
+        title="Workers"
+        actions={
+          <Button leftSection={<IconRefresh size={16} />} variant="light" onClick={refresh}>
+            Refresh
+          </Button>
+        }
+      />
 
       {notAvailable ? (
         <Alert
@@ -165,7 +168,7 @@ export default function WorkersPage() {
               <Card padding="md" mb="xl">
                 <Group gap="xs">
                   {allPools.map((pool) => {
-                    const poolWorkers = workers.filter((w) => w.pools.includes(pool));
+                    const poolWorkers = workers.filter((w) => w.pools?.includes(pool));
                     const poolOnline = poolWorkers.filter((w) => w.status === "online");
                     const poolCapacity = poolOnline.reduce((sum, w) => sum + w.max_tasks, 0);
                     return (

@@ -1,16 +1,13 @@
 import type { Metadata } from "next";
-import { Plus_Jakarta_Sans, Outfit } from "next/font/google";
 import { ColorSchemeScript, MantineProvider, createTheme } from "@mantine/core";
 
-import "./globals.css";
 import "@mantine/core/styles.css";
+import "@mantine/charts/styles.css";
 import "@mantine/notifications/styles.css";
+import "./globals.css";
 import MainLayout from "../components/MainLayout";
 import { AuthProvider } from "../components/AuthProvider";
 import { Notifications } from "@mantine/notifications";
-
-const jakarta = Plus_Jakarta_Sans({ subsets: ["latin"] });
-const outfit = Outfit({ subsets: ["latin"] });
 
 export const metadata: Metadata = {
   title: "Nagare | Dashboard",
@@ -19,10 +16,8 @@ export const metadata: Metadata = {
 
 const theme = createTheme({
   primaryColor: "blue",
-  fontFamily: jakarta.style.fontFamily,
   defaultRadius: "md",
   headings: {
-    fontFamily: outfit.style.fontFamily,
     fontWeight: "700",
     sizes: {
       h1: { fontSize: "2.5rem" },
@@ -66,9 +61,9 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
-        <ColorSchemeScript />
+        <ColorSchemeScript defaultColorScheme="dark" />
       </head>
-      <body className={jakarta.className}>
+      <body>
         <MantineProvider theme={theme} defaultColorScheme="dark">
           <Notifications position="top-right" zIndex={1000} />
           <AuthProvider>

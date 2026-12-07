@@ -1,10 +1,8 @@
-//go:build nofrontend
+//go:build !frontend || nofrontend
 
 package main
 
-import "embed"
+import "io/fs"
 
-// frontendEmbedFS is an empty FS used when building without the frontend
-// (e.g. the worker-only Docker image).  The master UI is not served in
-// this configuration.
-var frontendEmbedFS embed.FS
+// A source-only build serves the API without bundled dashboard assets.
+func frontendFS() fs.FS { return nil }

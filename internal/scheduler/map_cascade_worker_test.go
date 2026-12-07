@@ -2,9 +2,13 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -27,14 +31,13 @@ func TestCancelMapParentStopsRunningChildExecutorAndReplays(t *testing.T) {
 	})
 
 	startedPath := filepath.Join(t.TempDir(), "started")
-	finishedPath := filepath.Join(t.TempDir(), "finished")
 	dag := &models.DAGDef{
 		ID: "dag",
 		Tasks: []models.TaskDef{{
 			ID:      "map",
 			Type:    "map",
 			MapOver: "source",
-			Command: fmt.Sprintf("touch %q; sleep 30; touch %q", startedPath, finishedPath),
+			Command: fmt.Sprintf("echo $$ > %q; exec sleep 30", startedPath),
 		}},
 	}
 	getDAG := func(id string) (*models.DAGDef, bool) {
@@ -60,6 +63,14 @@ func TestCancelMapParentStopsRunningChildExecutorAndReplays(t *testing.T) {
 		t.Fatalf("Dispatch: %v", err)
 	}
 	waitForFile(t, startedPath)
+	pidFile, err := os.ReadFile(startedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidFile)))
+	if err != nil || pid <= 1 {
+		t.Fatalf("started child PID = %q, %v", pidFile, err)
+	}
 
 	sched := NewScheduler(store)
 	sched.dags["dag"] = dag
@@ -70,9 +81,12 @@ func TestCancelMapParentStopsRunningChildExecutorAndReplays(t *testing.T) {
 		t.Fatalf("replayed CancelTask(map parent): %v", err)
 	}
 
-	time.Sleep(150 * time.Millisecond)
-	if _, err := os.Stat(finishedPath); !os.IsNotExist(err) {
-		t.Fatalf("child executor reached post-cancellation marker: %v", err)
+	deadline := time.Now().Add(4 * time.Second)
+	for !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+		if time.Now().After(deadline) {
+			t.Fatalf("child executor %d survived cancellation", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	for _, attemptID := range []string{"map-parent", "map-child"} {
 		attempt, err := store.GetTaskInstance(attemptID)

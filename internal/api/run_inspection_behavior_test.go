@@ -37,7 +37,7 @@ tasks:
   - id: map
     type: map
     map_over: source
-    command: echo {{item}}
+    command: echo "$NAGARE_MAP_ITEM"
   - id: foo[bar]
     type: command
     command: echo ordinary
@@ -153,7 +153,7 @@ func requestRunInspection(t *testing.T, server *Server, runID string) map[string
 	t.Helper()
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/runs/"+runID+"/inspection", nil)
-	server.handleGetRunInspection(recorder, request)
+	server.routes(nil).ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("inspection status = %d, body = %s", recorder.Code, recorder.Body.String())
 	}

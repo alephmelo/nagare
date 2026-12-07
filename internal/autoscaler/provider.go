@@ -124,7 +124,7 @@ type SpinUpRequest struct {
 	MasterAddr string
 
 	// Token is the shared secret for master-worker authentication.
-	// Passed as --token to the spawned worker process.
+	// Passed through NAGARE_WORKER_TOKEN to the spawned worker process.
 	Token string
 
 	// NeedsGPU indicates the pool requires GPU resources.  Providers that

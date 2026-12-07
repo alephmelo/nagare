@@ -1,41 +1,21 @@
-import {
-  Table,
-  Group,
-  Text,
-  Badge,
-  ActionIcon,
-  Tooltip,
-  Pagination,
-  Card,
-  Center,
-} from "@mantine/core";
+import { Table, Group, Text, Badge, ActionIcon, Tooltip, Pagination, Card } from "@mantine/core";
 import { IconPlayerStop } from "@tabler/icons-react";
-import { useRouter } from "next/navigation";
+import Link from "next/link";
+import { formatElapsed } from "../../lib/format";
+import { runAPI, runHref } from "../../lib/routes";
 import { StatusBadge } from "../ui/StatusBadge";
-import { TriggerBadge } from "../ui/TriggerBadge";
+import { TriggerBadge, triggerOptions } from "../ui/TriggerBadge";
 import { TableColumnFilter } from "../ui/TableColumnFilter";
 import { EmptyState } from "../ui/EmptyState";
 import { apiFetch } from "../../lib/apiFetch";
 import { notifications } from "@mantine/notifications";
 
-export interface Run {
-  ID: string;
-  DAGID: string;
-  Status: string;
-  ExecDate: string;
-  TriggerType: string;
-  CreatedAt: string;
-  CompletedAt?: string;
-}
-
-interface Dag {
-  ID: string;
-}
+import type { Dag, Run } from "../../lib/workflows";
 
 interface RunsTableProps {
   runs: Run[];
   loading?: boolean;
-  dags?: Dag[]; // Empty if DAG filtering should be disabled/hidden
+  dags?: Pick<Dag, "ID">[]; // Empty if DAG filtering should be disabled/hidden
 
   totalRuns: number;
   limit: number;
@@ -68,23 +48,28 @@ export function RunsTable({
   onTriggerFilterChange,
   onRunKilled,
 }: RunsTableProps) {
-  const router = useRouter();
   const showDagColumn = dags !== undefined && onDagFilterChange !== undefined;
 
   const handleKillRun = async (e: React.MouseEvent, runID: string) => {
     e.stopPropagation();
     try {
-      const res = await apiFetch(`/api/runs/${runID}/kill`, { method: "POST" });
+      const res = await apiFetch(`${runAPI(runID)}/kill`, { method: "POST" });
       if (res.ok) {
         notifications.show({
           title: "Run Terminated",
           message: `Termination signal sent to run ${runID}.`,
           color: "orange",
         });
-        if (onRunKilled) onRunKilled();
+        onRunKilled?.();
+      } else {
+        throw new Error(`Request failed (${res.status})`);
       }
-    } catch (err) {
-      console.error("Failed to kill run:", err);
+    } catch {
+      notifications.show({
+        title: "Termination Failed",
+        message: `Could not terminate run ${runID}.`,
+        color: "red",
+      });
     }
   };
 
@@ -174,12 +159,7 @@ export function RunsTable({
                     onTriggerFilterChange(val);
                     onPageChange(1);
                   }}
-                  options={[
-                    { value: "all", label: "All Triggers" },
-                    { value: "manual", label: "Manual" },
-                    { value: "scheduled", label: "Scheduled" },
-                    { value: "triggered", label: "Triggered" },
-                  ]}
+                  options={[{ value: "all", label: "All Triggers" }, ...triggerOptions]}
                 />
               </Table.Th>
               <Table.Th
@@ -207,14 +187,9 @@ export function RunsTable({
 
           <Table.Tbody>
             {runs.map((run) => (
-              <Table.Tr
-                key={run.ID}
-                onClick={() => router.push(`/runs/?id=${run.ID}`)}
-                className="row-hover"
-                style={{ cursor: "pointer" }}
-              >
+              <Table.Tr key={run.ID} className="row-hover">
                 <Table.Td>
-                  <Text size="sm" fw={500}>
+                  <Text component={Link} href={runHref(run.ID)} size="sm" fw={500}>
                     {run.ID}
                   </Text>
                 </Table.Td>
@@ -237,9 +212,11 @@ export function RunsTable({
                 <Table.Td>
                   <Text size="sm" c="dimmed">
                     {run.CompletedAt
-                      ? `${Math.max(1, Math.floor((new Date(run.CompletedAt).getTime() - new Date(run.CreatedAt).getTime()) / 1000))}s`
+                      ? formatElapsed(
+                          (Date.parse(run.CompletedAt) - Date.parse(run.CreatedAt)) / 1000
+                        )
                       : run.Status === "running"
-                        ? `${Math.max(1, Math.floor((new Date().getTime() - new Date(run.CreatedAt).getTime()) / 1000))}s`
+                        ? formatElapsed((Date.now() - Date.parse(run.CreatedAt)) / 1000)
                         : "—"}
                   </Text>
                 </Table.Td>
@@ -247,6 +224,7 @@ export function RunsTable({
                   {run.Status === "running" && (
                     <Tooltip label="Kill Run">
                       <ActionIcon
+                        aria-label={`Kill run ${run.ID}`}
                         variant="light"
                         color="red"
                         onClick={(e) => handleKillRun(e, run.ID)}
@@ -265,7 +243,7 @@ export function RunsTable({
         {(!runs || runs.length === 0) && !loading && (
           <EmptyState
             title="No runs found"
-            description="Adjust your filters or trigger a new pipeline run."
+            description="Adjust your filters or trigger a new workflow run."
           />
         )}
       </Table.ScrollContainer>

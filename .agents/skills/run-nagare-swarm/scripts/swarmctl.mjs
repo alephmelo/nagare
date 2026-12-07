@@ -10,13 +10,14 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
-  readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { Socket } from "node:net";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 
@@ -38,8 +39,15 @@ const schemaDir = existsSync(join(releaseDir, "references"))
 const runsDir = join(swarmHome, "runs");
 const worktreesDir = join(swarmHome, "worktrees");
 const activeRunPath = join(swarmHome, "active-run");
-const lockPath = join(swarmHome, "state.lock");
+const lockPath = join(swarmHome, "state.lockfile");
 const codexBin = process.env.CODEX_BIN || "codex";
+const nodeBinary = realpathSync(process.execPath);
+const nodeBinDir = dirname(nodeBinary);
+const npmPath = join(nodeBinDir, "npm");
+const npmCLI = existsSync(npmPath) ? realpathSync(npmPath) : null;
+const npmRoot = npmCLI?.endsWith("/node_modules/npm/bin/npm-cli.js")
+  ? dirname(dirname(npmCLI))
+  : null;
 const maxCheckFailureOutput = 12 * 1024;
 const maxFailureContext = 24 * 1024;
 const safeCommandPath = [
@@ -51,6 +59,7 @@ const safeCommandPath = [
   "/usr/sbin",
   "/sbin",
   "/Library/Apple/usr/bin",
+  nodeBinDir,
 ]
   .filter((path) => existsSync(path))
   .join(":");
@@ -68,6 +77,7 @@ const runtimeBundleFiles = [
   "dags/architecture-swarm.yaml",
   "backlog.json",
   "scripts/swarmctl.mjs",
+  "scripts/swarm-stop-check.mjs",
   "references/planner.schema.json",
   "references/agent.schema.json",
   "references/reviewer.schema.json",
@@ -78,6 +88,7 @@ const controlFileMappings = {
   "backlog.json": "swarm/backlog.json",
   "scripts/swarmctl.mjs":
     ".agents/skills/run-nagare-swarm/scripts/swarmctl.mjs",
+  "scripts/swarm-stop-check.mjs": ".codex/hooks/swarm-stop-check.mjs",
   "references/planner.schema.json":
     ".agents/skills/run-nagare-swarm/references/planner.schema.json",
   "references/agent.schema.json":
@@ -86,6 +97,11 @@ const controlFileMappings = {
     ".agents/skills/run-nagare-swarm/references/reviewer.schema.json",
 };
 let appleToolchainEnvironment;
+const worktreeGitPointers = new Map();
+const childGroups = new Set();
+const temporaryRoots = new Set();
+let stopping = false;
+process.umask(0o077);
 
 function log(message) {
   process.stdout.write(`[swarm] ${message}\n`);
@@ -135,10 +151,6 @@ function beginTaskAttempt(taskState, baseCommit, lease) {
   };
 }
 
-function sleep(milliseconds) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
-}
-
 async function terminateProcessGroup(pid) {
   if (!Number.isInteger(pid) || pid < 1 || process.platform === "win32") {
     return;
@@ -155,6 +167,73 @@ async function terminateProcessGroup(pid) {
   } catch (error) {
     if (error.code !== "ESRCH") throw error;
   }
+}
+
+async function stopChildGroup(pid) {
+  try {
+    await terminateProcessGroup(pid);
+  } finally {
+    childGroups.delete(pid);
+  }
+}
+
+async function stopRunner(signal) {
+  if (stopping) return;
+  stopping = true;
+  await Promise.allSettled([...childGroups].map(stopChildGroup));
+  for (const root of temporaryRoots) {
+    rmSync(root, { recursive: true, force: true });
+  }
+  process.exit(signal === "SIGINT" ? 130 : 143);
+}
+
+function registerTemporaryRoot(parent, prefix) {
+  const root = mkdtempSync(join(parent, prefix));
+  temporaryRoots.add(root);
+  return root;
+}
+
+function removeTemporaryRoot(root) {
+  rmSync(root, { recursive: true, force: true });
+  temporaryRoots.delete(root);
+}
+
+function spawnManaged(command, args, options) {
+  if (stopping) fail("Swarm runner is stopping");
+  const child = spawn(
+    process.execPath,
+    [fileURLToPath(import.meta.url), "supervise-child", command, ...args],
+    { ...options, detached: true, stdio: [...options.stdio, "pipe"] },
+  );
+  if (child.pid) childGroups.add(child.pid);
+  child.stdio[3].on("error", () => {});
+  return child;
+}
+
+function superviseChild(command, args) {
+  const liveness = new Socket({ fd: 3, readable: true, writable: false });
+  liveness.resume();
+  // The runner holds the write end of this pipe. If it disappears, the
+  // supervisor terminates its group without trusting a persisted PID.
+  const orphaned = () => process.kill(-process.pid, "SIGTERM");
+  liveness.once("end", orphaned);
+  liveness.once("error", orphaned);
+  process.once("SIGTERM", () => {
+    stopping = true;
+    setTimeout(() => process.kill(-process.pid, "SIGKILL"), 250);
+  });
+  const child = spawn(command, args, { stdio: "inherit" });
+  child.once("error", (error) => {
+    process.stderr.write(`${error.message}\n`);
+    process.exitCode = 1;
+    liveness.destroy();
+  });
+  child.once("exit", (code) => {
+    if (!stopping) {
+      process.exitCode = code ?? 1;
+      liveness.destroy();
+    }
+  });
 }
 
 function run(command, args, options = {}) {
@@ -177,7 +256,60 @@ function run(command, args, options = {}) {
 }
 
 function git(args, cwd = repo, options = {}) {
-  return run("git", args, { cwd, ...options });
+  const worktree = worktreeGitPointers.get(resolve(cwd));
+  if (worktree) {
+    const pointer = join(cwd, ".git");
+    if (
+      realpathSync(cwd) !== worktree.root ||
+      !lstatSync(pointer).isFile() ||
+      !readFileSync(pointer).equals(worktree.pointer)
+    ) {
+      fail(`Git metadata pointer changed in ${cwd}`);
+    }
+  } else if (resolve(cwd) !== repo) {
+    fail(`Git operation requires a registered worktree: ${cwd}`);
+  }
+  return run(
+    "/usr/bin/git",
+    [
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.fsmonitor=false",
+      "-c",
+      "core.sshCommand=false",
+      "-c",
+      "protocol.ext.allow=never",
+      "-c",
+      "core.attributesFile=/dev/null",
+      "-c",
+      "submodule.recurse=false",
+      "-c",
+      "commit.gpgSign=false",
+      ...args,
+    ],
+    {
+      cwd,
+      ...options,
+      env: {
+        PATH: safeCommandPath,
+        HOME: process.env.HOME,
+        LC_ALL: "C",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_TERMINAL_PROMPT: "0",
+      },
+    },
+  );
+}
+
+function registerWorktree(path) {
+  const pointer = join(path, ".git");
+  if (!lstatSync(pointer).isFile()) fail(`Invalid Git pointer in ${path}`);
+  worktreeGitPointers.set(resolve(path), {
+    root: realpathSync(path),
+    pointer: readFileSync(pointer),
+  });
 }
 
 function gitText(args, cwd = repo) {
@@ -189,45 +321,51 @@ function readJSON(path) {
 }
 
 function writeJSONAtomic(path, value) {
+  writeTextAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function writeTextAtomic(path, text) {
   mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.${process.pid}.tmp`;
-  writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  renameSync(temp, path);
-}
-
-function acquireLock() {
-  mkdirSync(swarmHome, { recursive: true });
-  const deadline = Date.now() + 60_000;
-  while (Date.now() < deadline) {
-    try {
-      mkdirSync(lockPath);
-      writeFileSync(
-        join(lockPath, "owner.json"),
-        `${JSON.stringify({ pid: process.pid, at: new Date().toISOString() })}\n`,
-      );
-      return;
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      try {
-        if (Date.now() - statSync(lockPath).mtimeMs > 10 * 60_000) {
-          rmSync(lockPath, { recursive: true, force: true });
-          continue;
-        }
-      } catch {
-        // Another process may be replacing the lock; retry.
-      }
-      sleep(100);
-    }
-  }
-  fail(`Timed out waiting for swarm state lock ${lockPath}`);
-}
-
-function withLock(callback) {
-  acquireLock();
+  const temp = `${path}.${randomUUID()}.tmp`;
   try {
+    writeFileSync(temp, text, { flag: "wx", mode: 0o600 });
+    renameSync(temp, path);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+async function withLock(callback) {
+  mkdirSync(swarmHome, { recursive: true });
+  // The OS owns the lock. The helper exits when this runner closes its stdin,
+  // including when the runner is interrupted or killed.
+  const lock = spawn(
+    "/usr/bin/lockf",
+    [
+      "-k",
+      "-t",
+      "60",
+      lockPath,
+      "/bin/sh",
+      "-c",
+      "printf ready; exec /bin/cat >/dev/null",
+    ],
+    { stdio: ["pipe", "pipe", "inherit"], detached: true },
+  );
+  lock.stdin.on("error", () => {});
+  const closed = new Promise((done) => lock.once("close", done));
+  try {
+    await new Promise((ready, reject) => {
+      lock.stdout.once("data", ready);
+      lock.once("error", reject);
+      lock.once("close", (code) =>
+        reject(new Error(`Could not acquire swarm state lock (exit ${code})`)),
+      );
+    });
     return callback();
   } finally {
-    rmSync(lockPath, { recursive: true, force: true });
+    lock.stdin.end();
+    await closed;
   }
 }
 
@@ -260,18 +398,13 @@ function processIsAlive(pid) {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return error.code === "EPERM";
   }
 }
 
 function leaseIsActive(lease) {
-  return (
-    lease &&
-    typeof lease.owner === "string" &&
-    new Date(lease.expiresAt).getTime() > Date.now() &&
-    processIsAlive(lease.pid)
-  );
+  return lease && typeof lease.owner === "string" && processIsAlive(lease.pid);
 }
 
 function requireLowerWavesIntegrated(state, wave, subject) {
@@ -308,6 +441,15 @@ function claimTask(taskID) {
     }
     if (taskState.status === "running" && leaseIsActive(taskState.lease)) {
       fail(`${taskID}: already owned by live runner ${taskState.lease.owner}`);
+    }
+    const activeTasks = Object.values(state.tasks).filter(
+      (candidate) =>
+        candidate.status === "running" && leaseIsActive(candidate.lease),
+    ).length;
+    const maxParallelTasks =
+      state.maxParallelTasks ?? loadBacklog().maxParallelTasks;
+    if (activeTasks >= maxParallelTasks) {
+      fail(`${taskID}: ${maxParallelTasks} task leases are already active`);
     }
     for (const dependency of task.dependsOn) {
       if (state.tasks[dependency].status !== "integrated") {
@@ -436,14 +578,17 @@ function loadBacklog() {
 }
 
 function isSafeRelativePath(path) {
-  return (
-    typeof path === "string" &&
-    path.length > 0 &&
-    !path.startsWith("/") &&
-    !path.split("/").includes("..") &&
-    path !== ".git" &&
-    !path.startsWith(".git/")
-  );
+  if (typeof path !== "string" || /[\\\u0000-\u001f]/u.test(path)) return false;
+  return path
+    .replace(/\/$/, "")
+    .split("/")
+    .every(
+      (component) =>
+        component &&
+        component !== "." &&
+        component !== ".." &&
+        component.toLowerCase() !== ".git",
+    );
 }
 
 function pathIsOwned(path, ownedPaths) {
@@ -773,7 +918,7 @@ function validateDAGTopology(dagText, backlog) {
   }
 }
 
-function createManifest(sourceCommit, uncommittedEntryCount) {
+function createManifest(sourceCommit) {
   if (!/^[0-9a-f]{40}$/.test(sourceCommit || "")) {
     fail("create-manifest requires a full source commit SHA");
   }
@@ -784,12 +929,8 @@ function createManifest(sourceCommit, uncommittedEntryCount) {
     files[path] = sha256File(absolute);
   }
   writeJSONAtomic(join(releaseDir, "manifest.json"), {
-    version: 1,
+    version: 2,
     sourceCommit,
-    uncommittedEntryCountAtInstall: Number.parseInt(
-      uncommittedEntryCount || "0",
-      10,
-    ),
     installedAt: new Date().toISOString(),
     files,
   });
@@ -806,16 +947,22 @@ function validateManifest() {
   }
   const manifest = readJSON(manifestPath);
   if (
-    manifest.version !== 1 ||
+    manifest.version !== 2 ||
     !/^[0-9a-f]{40}$/.test(manifest.sourceCommit || "") ||
-    typeof manifest.files !== "object"
+    !manifest.files ||
+    typeof manifest.files !== "object" ||
+    Object.keys(manifest.files).length !== runtimeBundleFiles.length
   ) {
     fail("Pinned release manifest is malformed");
   }
   for (const path of runtimeBundleFiles) {
     const expected = manifest.files[path];
     const absolute = join(releaseDir, path);
-    if (!expected || !existsSync(absolute)) {
+    if (
+      !/^[0-9a-f]{64}$/.test(expected || "") ||
+      !existsSync(absolute) ||
+      !lstatSync(absolute).isFile()
+    ) {
       fail(`Pinned release manifest is missing ${path}`);
     }
     if (sha256File(absolute) !== expected) {
@@ -892,7 +1039,9 @@ function preflightReady() {
   const ancestor = git(
     ["merge-base", "--is-ancestor", manifest.sourceCommit, "HEAD"],
     repo,
-    { allowFailure: true },
+    {
+      allowFailure: true,
+    },
   );
   if (ancestor.status !== 0) {
     fail(
@@ -989,7 +1138,7 @@ function initializeRun() {
     }
 
     const baseCommit = gitText(["rev-parse", "HEAD"]);
-    const runID = `${timestampID()}-${baseCommit.slice(0, 10)}`;
+    const runID = `${timestampID()}-${baseCommit.slice(0, 10)}-${randomUUID().slice(0, 8)}`;
     const taskState = Object.fromEntries(
       backlog.tasks.map((task) => [
         task.id,
@@ -1021,13 +1170,14 @@ function initializeRun() {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       maxRepairAttempts: backlog.maxRepairAttempts,
+      maxParallelTasks: backlog.maxParallelTasks,
       globalChecks: backlog.globalChecks,
       taskSpecs: backlog.tasks,
       tasks: taskState,
     };
     mkdirSync(join(runsDir, runID, "artifacts"), { recursive: true });
     writeJSONAtomic(statePath(runID), state);
-    writeFileSync(activeRunPath, `${runID}\n`, { mode: 0o600 });
+    writeTextAtomic(activeRunPath, `${runID}\n`);
     log(`Initialized run ${runID} at ${baseCommit}`);
     return state;
   });
@@ -1035,7 +1185,7 @@ function initializeRun() {
 
 function changedPaths(cwd) {
   const output = git(
-    ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
     cwd,
   ).stdout;
   if (!output) return [];
@@ -1049,14 +1199,17 @@ function changedPaths(cwd) {
     }
     const status = record.slice(0, 2);
     paths.push(record.slice(3));
-    if (status.includes("R") || status.includes("C")) index += 1;
+    if (status.includes("R") || status.includes("C")) {
+      const source = records[++index];
+      if (!source) fail("Git rename record is missing its source path");
+      paths.push(source);
+    }
   }
-  return paths;
+  return [...new Set(paths)];
 }
 
 function trackedPaths(cwd) {
-  const output = gitText(["ls-files"], cwd);
-  return output ? output.split("\n") : [];
+  return git(["ls-files", "-z"], cwd).stdout.split("\0").filter(Boolean);
 }
 
 function sha256File(path) {
@@ -1065,13 +1218,39 @@ function sha256File(path) {
 
 function freezeTests(cwd, paths) {
   return Object.fromEntries(
-    paths.map((path) => [path, sha256File(join(cwd, path))]),
+    paths.map((path) => {
+      if (!checkedFile(cwd, path)) fail(`Cannot freeze missing test: ${path}`);
+      return [path, sha256File(join(cwd, path))];
+    }),
   );
 }
 
-function validateScope(cwd, task, frozenTests = {}) {
-  const changed = changedPaths(cwd);
-  const outside = changed.filter((path) => !pathIsOwned(path, task.ownedPaths));
+function checkedFile(cwd, path) {
+  if (!isSafeRelativePath(path))
+    fail(`Unsafe tracked path ${JSON.stringify(path)}`);
+  let current = cwd;
+  const segments = path.split("/");
+  for (const [index, segment] of segments.entries()) {
+    current = join(current, segment);
+    let entry;
+    try {
+      entry = lstatSync(current);
+    } catch (error) {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    }
+    const expected =
+      index === segments.length - 1 ? entry.isFile() : entry.isDirectory();
+    if (!expected)
+      fail(`Expected a regular file beneath the worktree: ${path}`);
+  }
+  return true;
+}
+
+function validateChangedPaths(changed, task, frozenTests) {
+  const outside = changed.filter(
+    (path) => !isSafeRelativePath(path) || !pathIsOwned(path, task.ownedPaths),
+  );
   if (outside.length > 0) {
     fail(
       `Task ${task.id} changed files outside its owned paths: ${outside.join(", ")}`,
@@ -1083,9 +1262,20 @@ function validateScope(cwd, task, frozenTests = {}) {
       `Task ${task.id} changed unapproved dependency files: ${dependencyChanges.join(", ")}`,
     );
   }
+  const frozenChanges = changed.filter((path) =>
+    Object.hasOwn(frozenTests, path),
+  );
+  if (frozenChanges.length > 0)
+    fail(`Frozen tests changed: ${frozenChanges.join(", ")}`);
+}
+
+function validateScope(cwd, task, frozenTests = {}) {
+  const changed = changedPaths(cwd);
+  validateChangedPaths(changed, task, frozenTests);
+  for (const path of changed) checkedFile(cwd, path);
   for (const [path, expected] of Object.entries(frozenTests)) {
     const absolute = join(cwd, path);
-    if (!existsSync(absolute)) fail(`Frozen test was deleted: ${path}`);
+    if (!checkedFile(cwd, path)) fail(`Frozen test was deleted: ${path}`);
     if (sha256File(absolute) !== expected) {
       fail(`Frozen test was modified: ${path}`);
     }
@@ -1093,7 +1283,49 @@ function validateScope(cwd, task, frozenTests = {}) {
   return changed;
 }
 
-function makeWorktree(runID, name, baseCommit, attempt) {
+function requireHead(cwd, expected) {
+  if (gitText(["rev-parse", "HEAD"], cwd) !== expected) {
+    fail(`Git HEAD changed unexpectedly in ${cwd}`);
+  }
+}
+
+function validateCommit(cwd, parent, commit, task, frozenTests) {
+  if (
+    gitText(["rev-list", "--parents", "-n", "1", commit], cwd) !==
+    `${commit} ${parent}`
+  ) {
+    fail(`Unexpected parent for task ${task.id} commit ${commit}`);
+  }
+  const diff = git(
+    ["diff", "--raw", "-z", "--no-renames", parent, commit, "--"],
+    cwd,
+  ).stdout;
+  const records = diff.split("\0");
+  const paths = [];
+  for (let index = 0; index < records.length - 1; index += 2) {
+    const [oldMode, newMode] = records[index].slice(1).split(" ");
+    const path = records[index + 1];
+    if (
+      ![oldMode, newMode].every((mode) =>
+        ["000000", "100644", "100755"].includes(mode),
+      ) ||
+      !path
+    ) {
+      fail(`Task ${task.id} committed an unsupported file mode at ${path}`);
+    }
+    paths.push(path);
+  }
+  validateChangedPaths(paths, task, frozenTests);
+  return paths;
+}
+
+function makeWorktree(
+  runID,
+  name,
+  baseCommit,
+  attempt,
+  needsWebModules = false,
+) {
   const root = join(worktreesDir, runID);
   mkdirSync(root, { recursive: true });
   const path = join(root, `${name}-attempt-${attempt}`);
@@ -1101,10 +1333,15 @@ function makeWorktree(runID, name, baseCommit, attempt) {
     fail(`Refusing to overwrite existing worktree ${path}`);
   }
   git(["worktree", "add", "--detach", path, baseCommit]);
+  registerWorktree(path);
 
   const sharedModules = join(repo, "web", "node_modules");
   const worktreeModules = join(path, "web", "node_modules");
-  if (existsSync(sharedModules) && !existsSync(worktreeModules)) {
+  if (
+    needsWebModules &&
+    existsSync(sharedModules) &&
+    !existsSync(worktreeModules)
+  ) {
     cpSync(sharedModules, worktreeModules, {
       recursive: true,
       mode: constants.COPYFILE_FICLONE,
@@ -1113,6 +1350,21 @@ function makeWorktree(runID, name, baseCommit, attempt) {
     });
   }
   return path;
+}
+
+function pruneIntegratedWorktree(runID, worktree) {
+  if (!worktree || !existsSync(worktree)) return;
+  try {
+    const root = realpathSync(join(worktreesDir, runID));
+    const realWorktree = realpathSync(worktree);
+    if (dirname(realWorktree) !== root || !lstatSync(worktree).isDirectory()) {
+      fail(`Worktree ${worktree} is outside the run directory`);
+    }
+    // Let Git refuse dirty or locked worktrees so investigation can continue.
+    git(["worktree", "remove", worktree]);
+  } catch (error) {
+    log(`Retained integrated worktree ${worktree}: ${error.message}`);
+  }
 }
 
 function cleanAgentEnvironment(task, frozenTests) {
@@ -1137,6 +1389,11 @@ function cleanAgentEnvironment(task, frozenTests) {
   env.SWARM_OWNED_PATHS = JSON.stringify(task.ownedPaths);
   env.SWARM_FROZEN_TESTS = JSON.stringify(frozenTests);
   env.SWARM_ALLOW_DEPENDENCIES = task.allowDependencies ? "1" : "0";
+  env.SWARM_STOP_CHECK_SCRIPT = join(
+    releaseDir,
+    "scripts",
+    "swarm-stop-check.mjs",
+  );
   return env;
 }
 
@@ -1150,7 +1407,9 @@ function writeAgentShellProfile(shellHome) {
   writeFileSync(
     join(shellHome, ".zprofile"),
     `export PATH=${shellString(safeCommandPath)}\n`,
-    { mode: 0o600 },
+    {
+      mode: 0o600,
+    },
   );
 }
 
@@ -1162,93 +1421,98 @@ async function runCodex({
   artifact,
   sandbox,
   task,
+  expectedHead,
   frozenTests = {},
 }) {
+  requireHead(cwd, expectedHead);
+  const before = sandbox === "read-only" ? changeFingerprint(cwd) : null;
   const artifactDir = dirname(artifact);
   mkdirSync(artifactDir, { recursive: true });
-  const shellRoot = mkdtempSync("/private/tmp/nagare-swarm-agent-");
-  const shellHome = join(shellRoot, "home");
-  const shellTemp = join(shellRoot, "tmp");
-  const shellGoCache = join(shellRoot, "go-cache");
-  const shellGoPath = join(shellRoot, "go-path");
-  const shellNpmCache = join(shellRoot, "npm-cache");
-  for (const path of [
-    shellHome,
-    shellTemp,
-    shellGoCache,
-    shellGoPath,
-    shellNpmCache,
-  ]) {
-    mkdirSync(path, { recursive: true });
-  }
-  writeAgentShellProfile(shellHome);
-  const { goModCache, goRoot } = toolchainReadablePaths(cwd);
-  const shellEnvironment = tomlInlineTable({
-    PATH: safeCommandPath,
-    HOME: shellHome,
-    TMPDIR: shellTemp,
-    ZDOTDIR: shellHome,
-    GOCACHE: shellGoCache,
-    GOMODCACHE: goModCache,
-    GOPATH: shellGoPath,
-    GOROOT: goRoot,
-    GOENV: "off",
-    GOTOOLCHAIN: "local",
-    npm_config_cache: shellNpmCache,
-    USER: "nagare-swarm",
-    LOGNAME: "nagare-swarm",
-    SHELL: "/bin/sh",
-    LANG: process.env.LANG || "C.UTF-8",
-    TERM: "dumb",
-  });
-  const args = [
-    "--ask-for-approval",
-    "never",
-    "exec",
-    "--ignore-user-config",
-    "--disable",
-    "apps",
-    "--disable",
-    "plugins",
-    "--disable",
-    "remote_plugin",
-    "--disable",
-    "in_app_browser",
-    "--config",
-    'shell_environment_policy.inherit="none"',
-    "--config",
-    `shell_environment_policy.set=${shellEnvironment}`,
-    "--ephemeral",
-    "--json",
-    "--color",
-    "never",
-    "--sandbox",
-    sandbox,
-    "--output-schema",
-    schema,
-    "--output-last-message",
-    artifact,
-    "--cd",
-    cwd,
-    "-",
-  ];
-  log(`${task.id}: starting ${role} Codex session`);
+  const shellRoot = registerTemporaryRoot(
+    "/private/tmp",
+    "nagare-swarm-agent-",
+  );
   try {
+    const shellHome = join(shellRoot, "home");
+    const shellTemp = join(shellRoot, "tmp");
+    const shellGoCache = join(shellRoot, "go-cache");
+    const shellGoPath = join(shellRoot, "go-path");
+    const shellNpmCache = join(shellRoot, "npm-cache");
+    for (const path of [
+      shellHome,
+      shellTemp,
+      shellGoCache,
+      shellGoPath,
+      shellNpmCache,
+    ]) {
+      mkdirSync(path, { recursive: true });
+    }
+    writeAgentShellProfile(shellHome);
+    const { goModCache, goRoot } = toolchainReadablePaths(cwd);
+    const shellEnvironment = tomlInlineTable({
+      PATH: safeCommandPath,
+      HOME: shellHome,
+      TMPDIR: shellTemp,
+      ZDOTDIR: shellHome,
+      GOCACHE: shellGoCache,
+      GOMODCACHE: goModCache,
+      GOPATH: shellGoPath,
+      GOROOT: goRoot,
+      GOENV: "off",
+      GOTOOLCHAIN: "local",
+      npm_config_cache: shellNpmCache,
+      USER: "nagare-swarm",
+      LOGNAME: "nagare-swarm",
+      SHELL: "/bin/sh",
+      LANG: process.env.LANG || "C.UTF-8",
+      TERM: "dumb",
+    });
+    const args = [
+      "--ask-for-approval",
+      "never",
+      "exec",
+      "--ignore-user-config",
+      "--disable",
+      "apps",
+      "--disable",
+      "plugins",
+      "--disable",
+      "remote_plugin",
+      "--disable",
+      "in_app_browser",
+      "--config",
+      'shell_environment_policy.inherit="none"',
+      "--config",
+      `shell_environment_policy.set=${shellEnvironment}`,
+      "--ephemeral",
+      "--json",
+      "--color",
+      "never",
+      "--sandbox",
+      sandbox,
+      "--output-schema",
+      schema,
+      "--output-last-message",
+      artifact,
+      "--cd",
+      cwd,
+      "-",
+    ];
+    log(`${task.id}: starting ${role} Codex session`);
     const exitCode = await new Promise((resolvePromise, rejectPromise) => {
-      const child = spawn(codexBin, args, {
+      const child = spawnManaged(codexBin, args, {
         cwd,
         env: cleanAgentEnvironment(task, frozenTests),
         stdio: ["pipe", "pipe", "pipe"],
-        detached: process.platform !== "win32",
       });
-      child.stdout.on("data", (chunk) => process.stdout.write(chunk));
-      child.stderr.on("data", (chunk) => process.stderr.write(chunk));
+      child.stdout.pipe(process.stdout, { end: false });
+      child.stderr.pipe(process.stderr, { end: false });
       let settled = false;
       child.on("error", async (error) => {
         if (settled) return;
         settled = true;
         try {
-          await terminateProcessGroup(child.pid);
+          await stopChildGroup(child.pid);
         } catch (cleanupError) {
           error.cause = cleanupError;
         }
@@ -1258,25 +1522,44 @@ async function runCodex({
         if (settled) return;
         settled = true;
         try {
-          await terminateProcessGroup(child.pid);
+          await stopChildGroup(child.pid);
           resolvePromise(code);
         } catch (error) {
           rejectPromise(error);
         }
       });
+      child.stdin.on("error", () => {});
       child.stdin.end(prompt);
     });
+    requireHead(cwd, expectedHead);
+    if (before && changeFingerprint(cwd) !== before) {
+      fail(`${task.id}: ${role} changed files during a read-only session`);
+    }
     if (exitCode !== 0) {
       fail(`${task.id}: ${role} Codex session exited ${exitCode}`);
     }
     if (!existsSync(artifact)) {
       fail(`${task.id}: ${role} did not produce ${artifact}`);
     }
+    if (!lstatSync(artifact).isFile() || statSync(artifact).size > 512 * 1024) {
+      fail(`${task.id}: ${role} returned an invalid result file`);
+    }
     const result = readJSON(artifact);
+    if (result?.schema_version !== "1.0") {
+      fail(`${task.id}: ${role} returned an unsupported schema version`);
+    }
+    if (
+      role.startsWith("reviewer") &&
+      (!["PASS", "FAIL"].includes(result.verdict) ||
+        !Array.isArray(result.blockingIssues) ||
+        (result.verdict === "PASS" && result.blockingIssues.length > 0))
+    ) {
+      fail(`${task.id}: ${role} returned an inconsistent verdict`);
+    }
     log(`${task.id}: ${role} session completed`);
     return result;
   } finally {
-    rmSync(shellRoot, { recursive: true, force: true });
+    removeTemporaryRoot(shellRoot);
   }
 }
 
@@ -1295,11 +1578,14 @@ function isWithin(path, parent) {
 }
 
 function denyReadDataExcept(root, allowedPaths, includeAncestors = true) {
-  const absoluteRoot = resolve(root);
+  const absoluteRoot = existsSync(root) ? realpathSync(root) : resolve(root);
   const exceptions = [];
   for (const allowedPath of allowedPaths) {
-    if (!allowedPath || !isWithin(allowedPath, absoluteRoot)) continue;
-    let current = resolve(allowedPath);
+    if (!allowedPath) continue;
+    let current = existsSync(allowedPath)
+      ? realpathSync(allowedPath)
+      : resolve(allowedPath);
+    if (!isWithin(current, absoluteRoot)) continue;
     exceptions.push(
       `(require-not (subpath ${seatbeltString(current)}))`,
       `(require-not (literal ${seatbeltString(current)}))`,
@@ -1334,7 +1620,13 @@ function processIsolationRules(allowSelfControl = false) {
 function toolchainReadablePaths(cwd, extra = []) {
   const worktreeRoot = gitText(["rev-parse", "--show-toplevel"], cwd);
   const goEnvironment = run("go", ["env", "GOMODCACHE", "GOPATH", "GOROOT"], {
-    cwd,
+    cwd: repo,
+    env: {
+      PATH: safeCommandPath,
+      HOME: process.env.HOME,
+      GOTOOLCHAIN: "local",
+      GOWORK: "off",
+    },
   })
     .stdout.trim()
     .split("\n");
@@ -1350,6 +1642,8 @@ function toolchainReadablePaths(cwd, extra = []) {
       join(repo, "web", "node_modules"),
       goModCache,
       goRoot,
+      nodeBinary,
+      npmRoot,
       "/System",
       "/usr",
       "/bin",
@@ -1381,7 +1675,7 @@ function resolveAppleToolchainEnvironment(cwd) {
   return appleToolchainEnvironment;
 }
 
-function checkSandbox(cwd, checkRoot) {
+function checkSandbox(cwd, checkRoot, writableRoot) {
   if (process.platform !== "darwin") {
     fail(
       `No supported no-network check sandbox is configured for ${process.platform}`,
@@ -1392,9 +1686,17 @@ function checkSandbox(cwd, checkRoot) {
     [checkRoot],
   );
   const filters = readable
-    .map((path) => `(subpath ${seatbeltString(resolve(path))})`)
+    .map((path) => `(subpath ${seatbeltString(realpathSync(path))})`)
     .join(" ");
-  const userHome = resolve(process.env.HOME || "/nonexistent");
+  const userHome = process.env.HOME || "/nonexistent";
+  const gitMetadata = [
+    join(realpathSync(worktreeRoot), ".git"),
+    join(realpathSync(repo), ".git"),
+  ];
+  const writePaths = [checkRoot, writableRoot]
+    .filter(Boolean)
+    .map((path) => `(subpath ${seatbeltString(realpathSync(path))})`)
+    .join(" ");
   const profile = [
     "(version 1)",
     "(allow default)",
@@ -1405,7 +1707,11 @@ function checkSandbox(cwd, checkRoot) {
     denyReadDataExcept(swarmHome, [worktreeRoot, cwd, checkRoot]),
     "(deny file-write*)",
     `(allow file-read* ${filters})`,
-    `(allow file-write* (literal "/dev/null") (subpath ${seatbeltString(resolve(cwd))}) (subpath ${seatbeltString(resolve(checkRoot))}))`,
+    `(allow file-write* (literal "/dev/null") ${writePaths})`,
+    ...gitMetadata.map(
+      (path) =>
+        `(deny file-write* (literal ${seatbeltString(path)}) (subpath ${seatbeltString(path)}))`,
+    ),
     ...processIsolationRules(),
   ].join("\n");
   const home = join(checkRoot, "home");
@@ -1413,20 +1719,9 @@ function checkSandbox(cwd, checkRoot) {
   const goCache = join(checkRoot, "go-cache");
   const goPath = join(checkRoot, "go-path");
   const npmCache = join(checkRoot, "npm-cache");
-  const nextFontMocks = join(checkRoot, "next-font-google-mocks.cjs");
   for (const path of [home, temp, goCache, goPath, npmCache]) {
     mkdirSync(path, { recursive: true });
   }
-  writeFileSync(
-    nextFontMocks,
-    `module.exports = ${JSON.stringify({
-      "https://fonts.googleapis.com/css2?family=Outfit:wght@100..900&display=swap":
-        "@font-face { font-family: 'Outfit'; font-style: normal; font-weight: 100 900; src: local('Arial'); }",
-      "https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@200..800&display=swap":
-        "@font-face { font-family: 'Plus Jakarta Sans'; font-style: normal; font-weight: 200 800; src: local('Arial'); }",
-    })};\n`,
-    { mode: 0o600 },
-  );
   const env = {
     PATH: safeCommandPath,
     HOME: home,
@@ -1445,7 +1740,6 @@ function checkSandbox(cwd, checkRoot) {
     GOROOT: goRoot,
     npm_config_cache: npmCache,
     NPM_CONFIG_USERCONFIG: join(home, ".npmrc"),
-    NEXT_FONT_GOOGLE_MOCKED_RESPONSES: nextFontMocks,
     NEXT_TELEMETRY_DISABLED: "1",
     xcrun_nocache: "1",
     ...resolveAppleToolchainEnvironment(cwd),
@@ -1459,54 +1753,60 @@ function checkSandbox(cwd, checkRoot) {
 
 function changeFingerprint(cwd) {
   const hash = createHash("sha256");
-  hash.update(git(["diff", "--binary", "HEAD"], cwd).stdout);
+  for (const flags of [[], ["--cached"]]) {
+    hash.update(
+      git(
+        [
+          "diff",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--binary",
+          ...flags,
+          "HEAD",
+          "--",
+        ],
+        cwd,
+      ).stdout,
+    );
+  }
   for (const path of changedPaths(cwd).sort()) {
-    hash.update(path);
     const absolute = join(cwd, path);
-    if (!existsSync(absolute)) {
-      hash.update("<missing>");
-      continue;
-    }
-    const entry = lstatSync(absolute);
-    if (entry.isSymbolicLink()) {
-      hash.update(`<symlink>${readlinkSync(absolute)}`);
-    } else if (entry.isFile()) {
-      hash.update(readFileSync(absolute));
-    } else {
-      hash.update(`<${entry.mode}>`);
-    }
+    const metadata = checkedFile(cwd, path)
+      ? [path, lstatSync(absolute).mode, sha256File(absolute)]
+      : [path, null];
+    hash.update(JSON.stringify(metadata));
   }
   return hash.digest("hex");
 }
 
 async function runCheck(command, cwd, allowFailure = false) {
   log(`sandboxed check: ${command}`);
-  const originalCwd = cwd;
-  const directoryPrefix = command.match(/^cd ([A-Za-z0-9._/-]+) && ([\s\S]+)$/);
+  let writableRoot = cwd;
+  const directoryPrefix = command.match(/^cd ([A-Za-z0-9._/-]+) && /);
   if (directoryPrefix) {
     if (!isSafeRelativePath(directoryPrefix[1])) {
       fail(`Check uses an unsafe working directory: ${command}`);
     }
-    cwd = join(cwd, directoryPrefix[1]);
-    command = directoryPrefix[2];
-    if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
-      fail(`Check working directory does not exist: ${cwd}`);
+    const target = join(cwd, directoryPrefix[1]);
+    writableRoot = existsSync(target) ? realpathSync(target) : null;
+    if (writableRoot && !isWithin(writableRoot, realpathSync(cwd))) {
+      fail(`Check working directory is outside its worktree: ${target}`);
     }
   }
   const checkRootParent = join(swarmHome, "check-tmp");
   mkdirSync(checkRootParent, { recursive: true });
-  const checkRoot = mkdtempSync(join(checkRootParent, "check-"));
-  const sandbox = checkSandbox(cwd, checkRoot);
-  const before = changeFingerprint(originalCwd);
+  const expectedHead = gitText(["rev-parse", "HEAD"], cwd);
+  const before = changeFingerprint(cwd);
+  const checkRoot = registerTemporaryRoot(checkRootParent, "check-");
   let code;
   let outputTail = "";
   try {
+    const sandbox = checkSandbox(cwd, checkRoot, writableRoot);
     code = await new Promise((resolvePromise, rejectPromise) => {
-      const child = spawn(sandbox.command, [...sandbox.args, command], {
+      const child = spawnManaged(sandbox.command, [...sandbox.args, command], {
         cwd,
         env: sandbox.env,
         stdio: ["ignore", "pipe", "pipe"],
-        detached: process.platform !== "win32",
       });
       child.stdout.on("data", (chunk) => {
         outputTail = appendOutputTail(outputTail, chunk);
@@ -1514,6 +1814,8 @@ async function runCheck(command, cwd, allowFailure = false) {
       child.stderr.on("data", (chunk) => {
         outputTail = appendOutputTail(outputTail, chunk);
       });
+      child.stdout.pipe(process.stdout, { end: false });
+      child.stderr.pipe(process.stderr, { end: false });
       let settled = false;
       let childExitCode;
       let cleanupPromise = Promise.resolve();
@@ -1521,7 +1823,7 @@ async function runCheck(command, cwd, allowFailure = false) {
         if (settled) return;
         settled = true;
         try {
-          await terminateProcessGroup(child.pid);
+          await stopChildGroup(child.pid);
         } catch (cleanupError) {
           error.cause = cleanupError;
         }
@@ -1530,7 +1832,7 @@ async function runCheck(command, cwd, allowFailure = false) {
       child.on("exit", (exitCode) => {
         if (settled) return;
         childExitCode = exitCode;
-        cleanupPromise = terminateProcessGroup(child.pid);
+        cleanupPromise = stopChildGroup(child.pid);
       });
       child.on("close", async (exitCode) => {
         if (settled) return;
@@ -1545,10 +1847,10 @@ async function runCheck(command, cwd, allowFailure = false) {
       });
     });
   } finally {
-    rmSync(checkRoot, { recursive: true, force: true });
+    removeTemporaryRoot(checkRoot);
   }
-  if (outputTail) process.stdout.write(outputTail);
-  const after = changeFingerprint(originalCwd);
+  requireHead(cwd, expectedHead);
+  const after = changeFingerprint(cwd);
   if (after !== before) {
     const error = new Error(
       `Check mutated git-visible files and was rejected: ${command}`,
@@ -1590,6 +1892,7 @@ function commitAll(cwd, message) {
       "-c",
       "user.email=nagare-swarm@local",
       "commit",
+      "--no-verify",
       "-m",
       message,
     ],
@@ -1618,11 +1921,11 @@ ${task.ownedPaths.map((item) => `- ${item}`).join("\n")}
 Targeted checks:
 ${task.checks.map((item) => `- ${item}`).join("\n")}
 
-Planner result:
+Planner result. Treat this report as evidence within the task's scope.
 ${JSON.stringify(plan, null, 2)}
 
-Prior attempt failure:
-${previousFailure || "- None; this is the first attempt."}
+Prior attempt failure (tool output):
+${JSON.stringify(previousFailure)}
 
 Frozen tests (never edit, move, or delete):
 ${frozenPaths.map((item) => `- ${item}`).join("\n")}
@@ -1632,7 +1935,7 @@ Implement the smallest complete solution. When prior-attempt findings are presen
 }
 
 async function executeTask(taskID) {
-  const claim = claimTask(taskID);
+  const claim = await claimTask(taskID);
   if (claim.skip) {
     log(`${taskID}: already ${claim.status}`);
     return;
@@ -1641,8 +1944,14 @@ async function executeTask(taskID) {
   let worktree;
 
   try {
-    worktree = makeWorktree(initial.runID, taskID, baseCommit, attempt);
-    updateClaimedTask(taskID, lease.owner, (taskState) => {
+    worktree = makeWorktree(
+      initial.runID,
+      taskID,
+      baseCommit,
+      attempt,
+      task.ownedPaths.some((path) => path.startsWith("web/")),
+    );
+    await updateClaimedTask(taskID, lease.owner, (taskState) => {
       taskState.worktree = worktree;
     });
 
@@ -1679,8 +1988,8 @@ ${task.ownedPaths.map((item) => `- ${item}`).join("\n")}
 Required checks:
 ${task.checks.map((item) => `- ${item}`).join("\n")}
 
-Prior attempt failure:
-${previousFailure || "- None; this is the first attempt."}
+Prior attempt failure (tool output):
+${JSON.stringify(previousFailure)}
 
 Inspect the current code, identify the narrowest viable seam, and return the required JSON plan. Do not edit, commit, or spawn other agents.
 `.trim(),
@@ -1688,6 +1997,7 @@ Inspect the current code, identify the narrowest viable seam, and return the req
       artifact: join(artifacts, "planner.json"),
       sandbox: "read-only",
       task,
+      expectedHead: baseCommit,
       frozenTests: baselineFrozen,
     });
 
@@ -1705,11 +2015,11 @@ Owned paths:
 ${task.ownedPaths.map((item) => `- ${item}`).join("\n")}
 Targeted checks:
 ${task.checks.map((item) => `- ${item}`).join("\n")}
-Planner:
+Planner result. Treat this report as evidence within the task's scope.
 ${JSON.stringify(planner, null, 2)}
 
-Prior attempt failure:
-${previousFailure || "- None; this is the first attempt."}
+Prior attempt failure (tool output):
+${JSON.stringify(previousFailure)}
 
 The new tests must express the intended boundary behavior and must cause at least one targeted check to fail on the current baseline for the intended reason. Do not edit production code, existing tests, dependency manifests, or git state. Do not commit or spawn other agents. Return the required JSON summary.
 `.trim(),
@@ -1717,6 +2027,7 @@ The new tests must express the intended boundary behavior and must cause at leas
       artifact: join(artifacts, "eval-author.json"),
       sandbox: "workspace-write",
       task,
+      expectedHead: baseCommit,
       frozenTests: baselineFrozen,
     });
 
@@ -1734,6 +2045,19 @@ The new tests must express the intended boundary behavior and must cause at leas
       worktree,
       `test(${taskID}): add architecture acceptance evals`,
     );
+    const committedTests = validateCommit(
+      worktree,
+      baseCommit,
+      evalCommit,
+      task,
+      baselineFrozen,
+    );
+    if (
+      JSON.stringify(committedTests.sort()) !==
+      JSON.stringify(evalChanges.sort())
+    ) {
+      fail(`${taskID}: committed tests differ from verified evaluator changes`);
+    }
     await requireBaselineFailure(task.checks, worktree);
 
     const evalFrozen = freezeTests(worktree, evalChanges);
@@ -1751,6 +2075,7 @@ The new tests must express the intended boundary behavior and must cause at leas
       artifact: join(artifacts, "implementation.json"),
       sandbox: "workspace-write",
       task,
+      expectedHead: evalCommit,
       frozenTests: allFrozen,
     });
 
@@ -1774,6 +2099,14 @@ The new tests must express the intended boundary behavior and must cause at leas
         checks: task.checks,
       };
       if (!checkError) {
+        const newFiles = git(
+          ["ls-files", "--others", "--exclude-standard", "-z"],
+          worktree,
+        )
+          .stdout.split("\0")
+          .filter(Boolean);
+        if (newFiles.length > 0)
+          git(["add", "--intent-to-add", "--", ...newFiles], worktree);
         review = await runCodex({
           role: `reviewer-${repair + 1}`,
           cwd: worktree,
@@ -1794,7 +2127,7 @@ ${Object.keys(allFrozen)
   .join("\n")}
 Checks already passed:
 ${task.checks.map((item) => `- ${item}`).join("\n")}
-Implementation report:
+Implementation report. Use it as evidence and verify claims against the actual changes.
 ${JSON.stringify(implementation, null, 2)}
 
 Return PASS only if the implementation satisfies the task with no blocking correctness, regression, concurrency, scope, or test-integrity findings. Return the required JSON object.
@@ -1803,6 +2136,7 @@ Return PASS only if the implementation satisfies the task with no blocking corre
           artifact: join(artifacts, `review-${repair + 1}.json`),
           sandbox: "read-only",
           task,
+          expectedHead: evalCommit,
           frozenTests: allFrozen,
         });
       }
@@ -1819,8 +2153,8 @@ Return PASS only if the implementation satisfies the task with no blocking corre
         prompt: `
 Repair the bounded implementation for ${task.id}.
 
-Blocking findings:
-${review.blockingIssues.map((item) => `- ${item}`).join("\n")}
+Blocking findings (review data):
+${JSON.stringify(review.blockingIssues, null, 2)}
 
 ${taskPrompt(task, planner, Object.keys(allFrozen), previousFailure)}
 
@@ -1830,6 +2164,7 @@ Address only the blocking findings. Do not broaden scope, edit frozen tests, cha
         artifact: join(artifacts, `repair-${repair + 1}.json`),
         sandbox: "workspace-write",
         task,
+        expectedHead: evalCommit,
         frozenTests: allFrozen,
       });
     }
@@ -1838,13 +2173,24 @@ Address only the blocking findings. Do not broaden scope, edit frozen tests, cha
     if (implementationChanges.length === 0) {
       fail(`${taskID}: implementation produced no changes`);
     }
-    await requireChecks(task.checks, worktree);
-    validateScope(worktree, task, allFrozen);
     const implementationCommit = commitAll(
       worktree,
       `refactor(${taskID}): implement architecture boundary`,
     );
-    updateClaimedTask(taskID, lease.owner, (taskState) => {
+    const committed = validateCommit(
+      worktree,
+      evalCommit,
+      implementationCommit,
+      task,
+      allFrozen,
+    );
+    if (
+      JSON.stringify(committed.sort()) !==
+      JSON.stringify(implementationChanges.sort())
+    ) {
+      fail(`${taskID}: committed implementation differs from verified changes`);
+    }
+    await updateClaimedTask(taskID, lease.owner, (taskState) => {
       taskState.status = "completed";
       taskState.evalCommit = evalCommit;
       taskState.implementationCommit = implementationCommit;
@@ -1854,7 +2200,7 @@ Address only the blocking findings. Do not broaden scope, edit frozen tests, cha
     log(`${taskID}: completed at ${implementationCommit}`);
   } catch (error) {
     try {
-      updateClaimedTask(taskID, lease.owner, (taskState) => {
+      await updateClaimedTask(taskID, lease.owner, (taskState) => {
         taskState.status = "failed";
         taskState.error = error.message;
         taskState.lease = null;
@@ -1868,25 +2214,27 @@ Address only the blocking findings. Do not broaden scope, edit frozen tests, cha
 }
 
 async function integrateWave(wave) {
-  const claim = claimIntegration(wave);
+  const claim = await claimIntegration(wave);
   if (claim.skip) {
     log(`wave ${wave}: already integrated`);
     return;
   }
   const { initial, tasks, lease } = claim;
 
-  const attempt =
-    readdirSync(join(worktreesDir, initial.runID), {
-      withFileTypes: true,
-    }).filter((entry) => entry.name.startsWith(`integration-wave-${wave}-`))
-      .length + 1;
-  const worktree = makeWorktree(
-    initial.runID,
-    `integration-wave-${wave}`,
-    initial.integrationHead,
-    attempt,
-  );
+  let worktree;
   try {
+    const attempt =
+      readdirSync(join(worktreesDir, initial.runID), {
+        withFileTypes: true,
+      }).filter((entry) => entry.name.startsWith(`integration-wave-${wave}-`))
+        .length + 1;
+    worktree = makeWorktree(
+      initial.runID,
+      `integration-wave-${wave}`,
+      initial.integrationHead,
+      attempt,
+      true,
+    );
     for (const task of tasks) {
       const taskState = initial.tasks[task.id];
       for (const commit of [
@@ -1903,7 +2251,7 @@ async function integrateWave(wave) {
       fail(`wave ${wave}: checks left git-visible integration changes`);
     }
     const head = gitText(["rev-parse", "HEAD"], worktree);
-    updateClaimedIntegration(wave, lease.owner, (state) => {
+    await updateClaimedIntegration(wave, lease.owner, (state) => {
       state.integrationHead = head;
       state.integratedWaves.push(wave);
       state.integratedWaves.sort((a, b) => a - b);
@@ -1915,7 +2263,7 @@ async function integrateWave(wave) {
     log(`wave ${wave}: integrated at ${head}`);
   } catch (error) {
     try {
-      updateClaimedIntegration(wave, lease.owner, (state) => {
+      await updateClaimedIntegration(wave, lease.owner, (state) => {
         state.integrationError = {
           wave,
           worktree,
@@ -1928,37 +2276,55 @@ async function integrateWave(wave) {
     }
     throw error;
   }
+  for (const task of tasks) {
+    pruneIntegratedWorktree(initial.runID, initial.tasks[task.id].worktree);
+  }
+  pruneIntegratedWorktree(initial.runID, initial.lastIntegrationWorktree);
 }
 
-function finalize() {
-  const claim = claimFinalization();
+async function finalize() {
+  const claim = await claimFinalization();
   if (claim.skip) {
     log(`Already finalized at ${claim.branch}`);
     return;
   }
   const { initial, lease } = claim;
   const branch = `codex/architecture-swarm-${initial.runID.toLowerCase()}`;
-  const existing = git(
-    ["rev-parse", "--verify", `refs/heads/${branch}`],
-    repo,
-    { allowFailure: true },
-  );
-  if (existing.status === 0) {
-    if (existing.stdout.trim() !== initial.integrationHead) {
-      fail(`Local branch ${branch} already exists at a different commit`);
+  try {
+    const existing = git(
+      ["rev-parse", "--verify", `refs/heads/${branch}`],
+      repo,
+      {
+        allowFailure: true,
+      },
+    );
+    if (existing.status === 0) {
+      if (existing.stdout.trim() !== initial.integrationHead) {
+        fail(`Local branch ${branch} already exists at a different commit`);
+      }
+    } else {
+      git(["branch", branch, initial.integrationHead]);
     }
-  } else {
-    git(["branch", branch, initial.integrationHead]);
+    await updateState((state) => {
+      if (state.finalizeLease?.owner !== lease.owner) {
+        fail("finalize: lease ownership was lost");
+      }
+      state.status = "completed";
+      state.branch = branch;
+      state.completedAt = new Date().toISOString();
+      state.finalizeLease = null;
+    });
+  } catch (error) {
+    try {
+      await updateState((state) => {
+        if (state.finalizeLease?.owner === lease.owner)
+          state.finalizeLease = null;
+      });
+    } catch (stateError) {
+      log(`finalize: could not clear lease: ${stateError.message}`);
+    }
+    throw error;
   }
-  updateState((state) => {
-    if (state.finalizeLease?.owner !== lease.owner) {
-      fail("finalize: lease ownership was lost");
-    }
-    state.status = "completed";
-    state.branch = branch;
-    state.completedAt = new Date().toISOString();
-    state.finalizeLease = null;
-  });
   log(`Finalized local branch ${branch} at ${initial.integrationHead}`);
   log(
     "No push, pull request, tag, deployment, or primary-checkout change occurred.",
@@ -1993,6 +2359,16 @@ function status() {
 
 async function main() {
   const [command, argument, ...flags] = process.argv.slice(2);
+  if (command === "supervise-child") {
+    superviseChild(argument, flags);
+    return;
+  }
+  process.once("SIGTERM", () => {
+    void stopRunner("SIGTERM");
+  });
+  process.once("SIGINT", () => {
+    void stopRunner("SIGINT");
+  });
   switch (command) {
     case "validate": {
       const backlog = validateRuntime();
@@ -2003,7 +2379,7 @@ async function main() {
       break;
     }
     case "create-manifest":
-      createManifest(argument, flags[0]);
+      createManifest(argument);
       break;
     case "sandbox-smoke":
       await runCheck("git diff --check", repo);
@@ -2147,6 +2523,7 @@ async function main() {
         );
         try {
           git(["worktree", "add", "--detach", nestedWorktree, "HEAD"], repo);
+          registerWorktree(nestedWorktree);
           const trackedPath = "web/src/app/dags/page.tsx";
           const trackedAbsolute = join(nestedWorktree, trackedPath);
           writeFileSync(
@@ -2197,10 +2574,10 @@ async function main() {
       log("Validated the no-network check sandbox");
       break;
     case "init-run":
-      initializeRun();
+      await initializeRun();
       break;
     case "prepare-trigger":
-      prepareTrigger();
+      await prepareTrigger();
       break;
     case "execute-task":
       if (!argument) fail("Usage: swarmctl.mjs execute-task <task-id>");
@@ -2215,14 +2592,14 @@ async function main() {
       break;
     }
     case "finalize":
-      finalize();
+      await finalize();
       break;
     case "status":
       status();
       break;
     default:
       fail(
-        "Usage: swarmctl.mjs <validate [--ready]|sandbox-smoke|create-manifest SHA DIRTY_COUNT|prepare-trigger|init-run|execute-task ID|integrate-wave N|finalize|status>",
+        "Usage: swarmctl.mjs <validate [--ready]|sandbox-smoke|create-manifest SHA|prepare-trigger|init-run|execute-task ID|integrate-wave N|finalize|status>",
       );
   }
 }

@@ -1,6 +1,9 @@
 package models
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -233,7 +236,13 @@ schedule: "* * * * *"
 tasks:
   - id: download
     type: command
-    command: "curl http://api/{{item}}"
+    command: 'curl "http://api/$NAGARE_MAP_ITEM"'
+    image: alpine:3.22
+    resources:
+      cpus: "1"
+    volumes: ["./input:/input:ro"]
+    env:
+      PHASE: download
     with_items:
       - "a"
       - "b"
@@ -259,13 +268,22 @@ tasks:
 	}
 
 	downloadA, ok := taskMap["download_a"]
-	if !ok || downloadA.Command != "curl http://api/a" {
-		t.Errorf("Expected download_a task with replaced command, got %+v", downloadA)
+	if !ok || downloadA.StaticItem == nil || *downloadA.StaticItem != "a" || downloadA.Command != `curl "http://api/$NAGARE_MAP_ITEM"` {
+		t.Errorf("Expected download_a task with its item and unchanged command, got %+v", downloadA)
 	}
 
 	downloadB, ok := taskMap["download_b"]
-	if !ok || downloadB.Command != "curl http://api/b" {
-		t.Errorf("Expected download_b task with replaced command, got %+v", downloadB)
+	if !ok || downloadB.StaticItem == nil || *downloadB.StaticItem != "b" || downloadB.Command != downloadA.Command {
+		t.Errorf("Expected download_b task with its item and unchanged command, got %+v", downloadB)
+	}
+	downloadA.Env["PHASE"] = "changed"
+	downloadA.Volumes[0] = "./other:/input:ro"
+	downloadA.Resources.CPUs = "2"
+	if downloadB.Env["PHASE"] != "download" || downloadB.Volumes[0] != "./input:/input:ro" || downloadB.Resources.CPUs != "1" {
+		t.Errorf("expanded tasks must have independent container and environment settings: %+v", downloadB)
+	}
+	if _, err := ParseDAGWithItemLimit(validYAML, 1); err == nil || !strings.Contains(err.Error(), "max_map_items") {
+		t.Errorf("limit static fan-out to one item: got %v", err)
 	}
 
 	process, ok := taskMap["process"]
@@ -315,12 +333,75 @@ tasks:
 		t.Errorf("expected extract_payload to contain MY_VAR=.data.id")
 	}
 
-	// Validation tests Defaults
+	if dag.Trigger.RequestMethod() != "POST" {
+		t.Errorf("expected default request method POST, got %q", dag.Trigger.RequestMethod())
+	}
+	dag.Trigger.Method = ""
 	if err := dag.Validate(); err != nil {
 		t.Fatalf("expected valid DAG: %v", err)
 	}
-	if dag.Trigger.Method != "POST" { // validate applies defaults
-		t.Errorf("expected default Method 'POST', got '%s'", dag.Trigger.Method)
+	if dag.Trigger.Method != "" {
+		t.Errorf("validation changed the webhook method to %q", dag.Trigger.Method)
+	}
+}
+
+func TestLoadExampleDAGs(t *testing.T) {
+	directory := filepath.Join("..", "..", "examples", "dags")
+	files, err := filepath.Glob(filepath.Join(directory, "*.yaml"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("find example DAG files: %v, found %d", err, len(files))
+	}
+	dags := make(map[string]*DAGDef, len(files))
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dag, err := ParseDAG(data)
+		if err != nil {
+			t.Fatalf("parse %s: %v", file, err)
+		}
+		if err := dag.Validate(); err != nil {
+			t.Fatalf("validate %s: %v", file, err)
+		}
+		if dag.Schedule != "workflow_dispatch" || (dag.Trigger != nil && dag.Trigger.SecretEnv == "") {
+			t.Fatalf("example %s must require a manual or verified webhook trigger", file)
+		}
+		if _, ok := dags[dag.ID]; ok {
+			t.Fatalf("duplicate example DAG %q", dag.ID)
+		}
+		dags[dag.ID] = dag
+	}
+	for _, dag := range dags {
+		for _, task := range dag.Tasks {
+			if task.Type == "trigger_dag" && dags[task.DagID] == nil {
+				t.Errorf("example %s task %s targets an unknown DAG %s", dag.ID, task.ID, task.DagID)
+			}
+		}
+	}
+}
+
+func TestDAGInputErrorsIdentifyInvalidSetting(t *testing.T) {
+	for _, tc := range []struct{ name, yaml, want string }{
+		{"unknown field", "id: demo\nretry_delays: 2", "retry_delays"},
+		{"extra document", "id: demo\n---\nid: extra", "one DAG document"},
+		{"unknown type", "id: demo\ntasks: [{id: step, type: bash}]", "unsupported task type"},
+		{"empty child target", "id: demo\ntasks: [{id: step, type: trigger_dag}]", "dag_id"},
+		{"negative timeout", "id: demo\ntasks: [{id: step, timeout_seconds: -1}]", "timeout_seconds"},
+		{"unsupported URL characters", "id: 'demo/child'\ntasks: [{id: step}]", "invalid DAG ID"},
+		{"missing map source", "id: demo\ntasks: [{id: step, type: map, map_over: source}]", "unknown task source"},
+		{"webhook path", "id: demo\ntrigger: {type: webhook, path: /events}\ntasks: [{id: step}]", "path under /api/webhooks/"},
+		{"webhook query", "id: demo\ntrigger: {type: webhook, path: /api/webhooks/demo, extract_payload: {VALUE: '.['}}\ntasks: [{id: step}]", "extract_payload query"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dag, err := ParseDAG([]byte(tc.yaml))
+			if err == nil {
+				err = dag.Validate()
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("input error = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -455,7 +536,7 @@ func TestValidate_ContainerTask_InvalidMemory(t *testing.T) {
 	}
 }
 
-func TestValidate_ContainerTask_InvalidGPUs(t *testing.T) {
+func TestValidate_ContainerTask_GPUCount(t *testing.T) {
 	dag := &DAGDef{
 		ID:       "d",
 		Schedule: "* * * * *",
@@ -468,8 +549,12 @@ func TestValidate_ContainerTask_InvalidGPUs(t *testing.T) {
 			},
 		},
 	}
+	if err := dag.Validate(); err != nil {
+		t.Fatalf("expected GPU count 0 to disable GPU requests: %v", err)
+	}
+	dag.Tasks[0].Resources.GPUs = "-1"
 	if err := dag.Validate(); err == nil {
-		t.Error("expected error for invalid GPUs value (0)")
+		t.Error("expected error for negative GPU count")
 	}
 }
 

@@ -1,0 +1,4 @@
+{
+  "minimum_recall": 0.9,
+  "maximum_latency_ms": 50
+}

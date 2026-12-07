@@ -1,12 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { apiFetch, registerUnauthorizedHandler } from "@/lib/apiFetch";
-
-const STORAGE_KEY = "nagare_api_key";
+import { apiFetch, registerUnauthorizedHandler, setAPIKey } from "@/lib/apiFetch";
 
 describe("apiFetch", () => {
   beforeEach(() => {
-    localStorage.clear();
-    // Reset the global unauthorized handler between tests
+    setAPIKey(null);
     registerUnauthorizedHandler(() => {});
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
   });
@@ -15,7 +12,7 @@ describe("apiFetch", () => {
     vi.restoreAllMocks();
   });
 
-  it("makes a request without Authorization header when no key is stored", async () => {
+  it("makes a request without Authorization header when no key is active", async () => {
     await apiFetch("/api/dags");
 
     const [, init] = (fetch as ReturnType<typeof vi.fn>).mock.calls[0];
@@ -23,8 +20,8 @@ describe("apiFetch", () => {
     expect(headers.has("Authorization")).toBe(false);
   });
 
-  it("attaches Bearer token when an API key is stored", async () => {
-    localStorage.setItem(STORAGE_KEY, "test-key-123");
+  it("attaches Bearer token when an API key is active", async () => {
+    setAPIKey("test-key-123");
 
     await apiFetch("/api/dags");
 
@@ -34,7 +31,7 @@ describe("apiFetch", () => {
   });
 
   it("passes through the URL and additional init options", async () => {
-    localStorage.setItem(STORAGE_KEY, "key");
+    setAPIKey("key");
 
     await apiFetch("/api/dags", { method: "POST", body: '{"foo":"bar"}' });
 

@@ -3,32 +3,46 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
+    "schema_version",
     "summary",
     "files",
     "tests",
     "remainingRisks"
   ],
   "properties": {
+    "schema_version": {
+      "type": "string",
+      "enum": [
+        "1.0"
+      ]
+    },
     "summary": {
-      "type": "string"
+      "type": "string",
+      "maxLength": 8192
     },
     "files": {
       "type": "array",
       "items": {
-        "type": "string"
-      }
+        "type": "string",
+        "maxLength": 4096
+      },
+      "maxItems": 64
     },
     "tests": {
       "type": "array",
       "items": {
-        "type": "string"
-      }
+        "type": "string",
+        "maxLength": 4096
+      },
+      "maxItems": 64
     },
     "remainingRisks": {
       "type": "array",
       "items": {
-        "type": "string"
-      }
+        "type": "string",
+        "maxLength": 4096
+      },
+      "maxItems": 64
     }
   }
 }

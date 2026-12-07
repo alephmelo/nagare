@@ -223,7 +223,7 @@ func TestCompareAndSetDagRunStatusForTaskSnapshot(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetLatestTaskAttempts: %v", err)
 		}
-		if err := store.UpdateTaskInstanceStatus("run-stale-state_task", TaskSuccess); err != nil {
+		if err := setStoreTaskState(store, "run-stale-state_task", TaskSuccess, ""); err != nil {
 			t.Fatalf("UpdateTaskInstanceStatus: %v", err)
 		}
 
@@ -260,7 +260,7 @@ func TestEnsureTaskInstanceRejectsDifferentIdentityForLogicalAttempt(t *testing.
 	if !created {
 		t.Fatal("first EnsureTaskInstance did not create the row")
 	}
-	if err := store.UpdateTaskInstanceStatus(instance.ID, TaskRunning); err != nil {
+	if err := setStoreTaskState(store, instance.ID, TaskRunning, ""); err != nil {
 		t.Fatalf("progress task: %v", err)
 	}
 	created, err = store.EnsureTaskInstance(&instance)

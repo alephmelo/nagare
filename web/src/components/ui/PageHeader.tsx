@@ -1,6 +1,6 @@
 import { Group, Title, Button, Text } from "@mantine/core";
 import { IconArrowLeft } from "@tabler/icons-react";
-import { useRouter } from "next/navigation";
+import Link from "next/link";
 
 interface PageHeaderProps {
   title: string;
@@ -19,17 +19,16 @@ export function PageHeader({
   backTo = "/",
   actions,
 }: PageHeaderProps) {
-  const router = useRouter();
-
   return (
     <Group justify="space-between" mb="xl">
       <Group>
         {showBack && (
           <Button
+            component={Link}
+            href={backTo}
             variant="subtle"
             color="gray"
             leftSection={<IconArrowLeft size={16} />}
-            onClick={() => router.push(backTo)}
             className="back-btn-hover"
           >
             Back
@@ -43,7 +42,7 @@ export function PageHeader({
             {badge && badge}
           </Group>
           {subtitle && (
-            <Text size="xs" c="dimmed" style={{ fontFamily: "monospace", marginTop: 4 }}>
+            <Text size="sm" c="dimmed" mt={4}>
               {subtitle}
             </Text>
           )}

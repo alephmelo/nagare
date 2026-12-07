@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { join } from "node:path";
 
 function reply(message) {
   process.stdout.write(
@@ -26,9 +27,23 @@ try {
   process.exit(0);
 }
 
-const cwd = input.cwd || process.cwd();
-const owned = JSON.parse(process.env.SWARM_OWNED_PATHS || "[]");
-const frozen = JSON.parse(process.env.SWARM_FROZEN_TESTS || "{}");
+const cwd = realpathSync(input.cwd || process.cwd());
+let owned, frozen;
+try {
+  owned = JSON.parse(process.env.SWARM_OWNED_PATHS || "[]");
+  frozen = JSON.parse(process.env.SWARM_FROZEN_TESTS || "{}");
+  if (
+    !Array.isArray(owned) ||
+    owned.some((entry) => typeof entry !== "string") ||
+    !frozen ||
+    typeof frozen !== "object"
+  ) {
+    throw new Error("Invalid scope metadata");
+  }
+} catch {
+  reply("The swarm guard could not read the task scope.");
+  process.exit(0);
+}
 const protectedFiles = new Set([
   "go.mod",
   "go.sum",
@@ -39,20 +54,40 @@ const protectedFiles = new Set([
 ]);
 
 const status = spawnSync(
-  "git",
-  ["status", "--porcelain=v1", "--untracked-files=all"],
-  { cwd, encoding: "utf8" },
+  "/usr/bin/git",
+  [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--no-renames",
+    "--untracked-files=all",
+  ],
+  {
+    cwd,
+    encoding: "utf8",
+    env: {
+      PATH: "/usr/bin:/bin",
+      LC_ALL: "C",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+    },
+  },
 );
 if (status.status !== 0) {
-  reply(`The swarm guard could not inspect git status: ${status.stderr.trim()}`);
+  reply(
+    `The swarm guard could not inspect git status: ${status.stderr?.trim() || status.error?.message || "unknown error"}`,
+  );
   process.exit(0);
 }
 
 const changed = status.stdout
-  .split("\n")
+  .split("\0")
   .filter(Boolean)
-  .map((line) => line.slice(3))
-  .map((path) => (path.includes(" -> ") ? path.split(" -> ").at(-1) : path));
+  .map((record) => record.slice(3));
 
 const allowed = (path) =>
   owned.some((entry) =>
@@ -79,7 +114,13 @@ if (
 for (const [path, expected] of Object.entries(frozen)) {
   let contents;
   try {
-    contents = readFileSync(path);
+    const components = path.split("/");
+    if (components.some((part) => !part || part === "." || part === ".."))
+      throw new Error("Invalid path");
+    const absolute = join(cwd, path);
+    if (realpathSync(absolute) !== absolute || !lstatSync(absolute).isFile())
+      throw new Error("Invalid file type");
+    contents = readFileSync(absolute);
   } catch {
     reply(`Frozen evaluator test was deleted or moved: ${path}`);
     process.exit(0);

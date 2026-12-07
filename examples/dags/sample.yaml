@@ -1,0 +1,20 @@
+id: sample_dag
+description: "A simple workflow to try Nagare"
+schedule: "workflow_dispatch"
+tasks:
+  - id: download_data
+    type: command
+    command: "echo 'Downloading data...' && sleep 2 && echo 'Data downloaded!'"
+
+  - id: process_data
+    type: command
+    command: "echo 'Processing data...' && sleep 5 && echo 'Data processed!'"
+    timeout_seconds: 300
+    depends_on:
+      - download_data
+
+  - id: generate_report
+    type: command
+    command: "echo 'Generating report...' && sleep 1 && echo 'Report done!'"
+    depends_on:
+      - process_data

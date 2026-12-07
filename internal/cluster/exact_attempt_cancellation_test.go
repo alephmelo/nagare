@@ -1,13 +1,69 @@
 package cluster
 
 import (
-	"fmt"
+	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/alephmelo/nagare/internal/models"
 	"github.com/alephmelo/nagare/internal/tasklifecycle"
+	"github.com/alephmelo/nagare/internal/worker"
 )
+
+func TestExpiryRecoverySurvivesWorkerRegistration(t *testing.T) {
+	store, err := models.NewStore(filepath.Join(t.TempDir(), "expiry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	if err := store.CreateDagRun(&models.DagRun{ID: "run", DAGID: "dag", Status: models.RunRunning}); err != nil {
+		t.Fatal(err)
+	}
+	ti := models.TaskInstance{ID: "attempt", RunID: "run", TaskID: "task", Attempt: 1, Status: models.TaskQueued}
+	if err := store.CreateTaskInstance(&ti); err != nil {
+		t.Fatal(err)
+	}
+	coordinator := NewCoordinator(store, nil, time.Minute, "")
+	lifecycle := &failOnceCompletion{Lifecycle: tasklifecycle.New(store), fail: true}
+	coordinator.lifecycle = lifecycle
+	reg := WorkerRegistration{WorkerID: "worker", Pools: []string{"default"}, MaxTasks: 1}
+	coordinator.Register(reg)
+	if disposition, err := coordinator.claimRemote(reg.WorkerID, "default", ti, &worker.TaskAssignment{Retries: 1}, time.Now()); err != nil || disposition != tasklifecycle.Applied {
+		t.Fatalf("claim = %v, %v", disposition, err)
+	}
+	// Advance the worker's observed inactivity without a wall-clock wait.
+	coordinator.workers[reg.WorkerID].LastSeen = time.Now().Add(-2 * time.Minute)
+	coordinator.ExpireStaleWorkers()
+	queuedForRecovery, err := store.GetTaskInstance(ti.ID)
+	if err != nil || queuedForRecovery.Status != models.TaskRunning {
+		t.Fatalf("first recovery should fail transiently: %v, %v", queuedForRecovery, err)
+	}
+
+	coordinator.Register(reg)
+	coordinator.ExpireStaleWorkers()
+	recovered, err := store.GetTaskInstance(ti.ID)
+	if err != nil || recovered.Status != models.TaskUpForRetry {
+		t.Fatalf("recovered attempt = %v, %v", recovered, err)
+	}
+	workers := coordinator.ListWorkers()
+	if len(workers) != 1 || workers[0].Status != "online" || workers[0].ActiveTasks != 0 {
+		t.Fatalf("re-registered worker did not recover its capacity: %v", workers)
+	}
+}
+
+type failOnceCompletion struct {
+	*tasklifecycle.Lifecycle
+	fail bool
+}
+
+func (l *failOnceCompletion) Complete(input tasklifecycle.Completion) (tasklifecycle.Disposition, error) {
+	if l.fail {
+		l.fail = false
+		return 0, errors.New("database temporarily unavailable")
+	}
+	return l.Lifecycle.Complete(input)
+}
 
 func TestCompleteRemoteCancelledDelegatesByExactAttemptID(t *testing.T) {
 	lifecycle := &remoteCancellationLifecycleSpy{}
@@ -16,8 +72,6 @@ func TestCompleteRemoteCancelledDelegatesByExactAttemptID(t *testing.T) {
 		assignments: map[string]*remoteAssignment{
 			"stale-attempt": {
 				workerID: "worker-1",
-				runID:    "run-1",
-				taskID:   "task-1",
 			},
 		},
 		workers: map[string]*WorkerInfo{
@@ -46,10 +100,7 @@ func TestCompleteRemoteCancelledDelegatesByExactAttemptID(t *testing.T) {
 }
 
 func TestCompleteRemoteCancelledDoesNotCancelSuccessorAttempt(t *testing.T) {
-	store, err := models.NewStore(fmt.Sprintf(
-		"file:%s?mode=memory&cache=private&_busy_timeout=5000",
-		t.Name(),
-	))
+	store, err := models.NewStore(filepath.Join(t.TempDir(), "cancellation.db"))
 	if err != nil {
 		t.Fatalf("create store: %v", err)
 	}
@@ -78,8 +129,6 @@ func TestCompleteRemoteCancelledDoesNotCancelSuccessorAttempt(t *testing.T) {
 	coordinator := NewCoordinator(store, nil, 30*time.Second, "")
 	coordinator.assignments["stale-attempt"] = &remoteAssignment{
 		workerID: "worker-1",
-		runID:    "run-1",
-		taskID:   "task-1",
 	}
 	coordinator.workers["worker-1"] = &WorkerInfo{ActiveTasks: 1}
 

@@ -3,12 +3,19 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
+    "schema_version",
     "verdict",
     "summary",
     "blockingIssues",
     "checks"
   ],
   "properties": {
+    "schema_version": {
+      "type": "string",
+      "enum": [
+        "1.0"
+      ]
+    },
     "verdict": {
       "type": "string",
       "enum": [
@@ -17,19 +24,24 @@
       ]
     },
     "summary": {
-      "type": "string"
+      "type": "string",
+      "maxLength": 8192
     },
     "blockingIssues": {
       "type": "array",
       "items": {
-        "type": "string"
-      }
+        "type": "string",
+        "maxLength": 4096
+      },
+      "maxItems": 64
     },
     "checks": {
       "type": "array",
       "items": {
-        "type": "string"
-      }
+        "type": "string",
+        "maxLength": 4096
+      },
+      "maxItems": 64
     }
   }
 }

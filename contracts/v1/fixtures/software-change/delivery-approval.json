@@ -1,0 +1,16 @@
+{
+  "schema_version": "1.0",
+  "id": "software-change-delivery-approval",
+  "target_kind": "delivery",
+  "delivery_digest": "sha256:83e4caa15d038d3031fe6f43b037960cd06f85b88b821600ffe7cdfba5c97bfb",
+  "actor": {
+    "id": "fixture-user",
+    "channel": "nagare-ui",
+    "kind": "human"
+  },
+  "decision": "approved",
+  "granted_capabilities": [],
+  "decided_at": "2026-07-27T14:37:00Z",
+  "expires_at": "2026-07-28T14:37:00Z",
+  "idempotency_key": "software-change-delivery-approval-v1"
+}

@@ -1,7 +1,10 @@
 {
   "schema_version": "1.0",
   "id": "software-change-delivery-receipt",
+  "work_item_id": "software-change-work-item",
   "delivery_id": "software-change-draft-pr",
+  "delivery_digest": "sha256:83e4caa15d038d3031fe6f43b037960cd06f85b88b821600ffe7cdfba5c97bfb",
+  "approval_id": "software-change-delivery-approval",
   "idempotency_key": "software-change-draft-pr-v1",
   "outcome": "applied",
   "artifacts": [

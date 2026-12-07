@@ -3,6 +3,8 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -57,6 +59,41 @@ func TestLoadConfig_MissingFile(t *testing.T) {
 	}
 	if cfg.APIKey != "" {
 		t.Errorf("expected empty APIKey for default config, got %q", cfg.APIKey)
+	}
+	if cfg.MaxMapItems != DefaultMaxMapItems || len(cfg.LocalTaskEnv) != 0 {
+		t.Fatalf("unexpected execution defaults: max_map_items=%d local_task_env=%v", cfg.MaxMapItems, cfg.LocalTaskEnv)
+	}
+}
+
+func TestLoadConfigExecutionOptions(t *testing.T) {
+	cfg, err := LoadConfig(writeYAML(t, `
+worker_pools:
+  default: 0
+  container: 2
+max_map_items: 75
+local_task_env: [PROJECT_DIR, TMPDIR]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxMapItems != 75 || cfg.WorkerPools["default"] != 0 || !slices.Equal(cfg.LocalTaskEnv, []string{"PROJECT_DIR", "TMPDIR"}) {
+		t.Fatalf("unexpected execution options: %+v", cfg)
+	}
+}
+
+func TestLoadConfigRejectsInvalidSettings(t *testing.T) {
+	for _, tc := range []struct{ yaml, want string }{
+		{"autoscaler: {cooldown_seconds: 10}", "cooldown_seconds"},
+		{"worker_pools: {default: -1}", "worker_pools.default"},
+		{"autoscaler: {scale_down_idle_mins: -1}", "autoscaler.scale_down_idle_mins"},
+		{"max_map_items: -1", "max_map_items"},
+		{"local_task_env: ['PROJECT-DIR']", "local_task_env"},
+		{"worker_pools: {}\n---\nworker_pools: {}", "one config document"},
+	} {
+		_, err := LoadConfig(writeYAML(t, tc.yaml))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("LoadConfig(%q) error = %v, want %q", tc.yaml, err, tc.want)
+		}
 	}
 }
 

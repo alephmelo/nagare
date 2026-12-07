@@ -1,0 +1,11 @@
+{
+  "id": "ml-experiment-report-delivery",
+  "work_item_id": "ml-experiment-work-item",
+  "target": "fixture://reports/ml-experiment/001",
+  "artifacts": [
+    {
+      "id": "ml-experiment-report",
+      "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  ]
+}

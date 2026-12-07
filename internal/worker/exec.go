@@ -1,11 +1,13 @@
 package worker
 
 import (
-	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -26,15 +28,18 @@ type TaskAssignment struct {
 	Attempt        int      `json:"attempt"`
 
 	// Container executor fields — only populated when the task specifies an image.
-	Image     string               `json:"image,omitempty"`
-	Workdir   string               `json:"workdir,omitempty"`
-	Volumes   []string             `json:"volumes,omitempty"`
-	Resources *models.ResourcesDef `json:"resources,omitempty"`
+	Image          string               `json:"image,omitempty"`
+	Workdir        string               `json:"workdir,omitempty"`
+	Volumes        []string             `json:"volumes,omitempty"`
+	Resources      *models.ResourcesDef `json:"resources,omitempty"`
+	NetworkMode    string               `json:"network_mode,omitempty"`
+	ReadOnlyRootFS bool                 `json:"read_only_rootfs,omitempty"`
 }
 
-// PrepareTaskAssignment resolves a TaskInstance + DagRun into a TaskAssignment
-// by looking up the task definition in the DAG, applying {{item}} substitution,
-// and assembling the full environment variable list.
+var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// PrepareTaskAssignment resolves a task definition and the explicit environment
+// a task can use on any execution backend.
 //
 // Returns an error if the task definition cannot be found in the DAG.
 func PrepareTaskAssignment(run *models.DagRun, ti models.TaskInstance, dag *models.DAGDef) (*TaskAssignment, error) {
@@ -43,31 +48,36 @@ func PrepareTaskAssignment(run *models.DagRun, ti models.TaskInstance, dag *mode
 		return nil, fmt.Errorf("task definition %q not found in DAG %q", ti.TaskID, dag.ID)
 	}
 
-	// Apply {{item}} template substitution for map tasks.
-	cmdStr := taskDef.Command
-	if ti.ItemValue != nil {
-		cmdStr = strings.ReplaceAll(cmdStr, "{{item}}", *ti.ItemValue)
+	item := ti.ItemValue
+	if item == nil {
+		item = taskDef.StaticItem
+	}
+	if item != nil && strings.Contains(taskDef.Command, "{{item}}") {
+		return nil, fmt.Errorf("task %q: replace {{item}} with a quoted \"$NAGARE_MAP_ITEM\" expansion", ti.TaskID)
 	}
 
-	// Assemble environment: OS env + execution metadata + run conf + task env.
-	env := make([]string, 0, len(os.Environ())+10)
-	env = append(env, os.Environ()...)
-
+	vars := make(map[string]string, len(run.Conf)+len(taskDef.Env)+3)
+	maps.Copy(vars, run.Conf)
+	maps.Copy(vars, taskDef.Env)
 	execDateStr := run.ExecDate.Format(time.RFC3339)
-	env = append(env, fmt.Sprintf("NAGARE_EXECUTION_DATE=%s", execDateStr))
-	env = append(env, fmt.Sprintf("NAGARE_SCHEDULED_TIME=%s", execDateStr))
-
-	for k, v := range run.Conf {
-		env = append(env, fmt.Sprintf("%s=%s", k, v))
+	vars["NAGARE_EXECUTION_DATE"] = execDateStr
+	vars["NAGARE_SCHEDULED_TIME"] = execDateStr
+	if item != nil {
+		vars["NAGARE_MAP_ITEM"] = *item
 	}
-	for k, v := range taskDef.Env {
-		env = append(env, fmt.Sprintf("%s=%s", k, v))
+
+	env := make([]string, 0, len(vars))
+	for name, value := range vars {
+		if !envNamePattern.MatchString(name) || strings.ContainsRune(value, 0) {
+			return nil, fmt.Errorf("task %q: invalid environment entry %q", ti.TaskID, name)
+		}
+		env = append(env, name+"="+value)
 	}
 
 	return &TaskAssignment{
 		TaskInstanceID: ti.ID,
 		RunID:          ti.RunID,
-		Command:        cmdStr,
+		Command:        taskDef.Command,
 		Env:            env,
 		TimeoutSecs:    taskDef.TimeoutSeconds,
 		Retries:        taskDef.Retries,
@@ -76,12 +86,9 @@ func PrepareTaskAssignment(run *models.DagRun, ti models.TaskInstance, dag *mode
 		Workdir:        taskDef.Workdir,
 		Volumes:        taskDef.Volumes,
 		Resources:      taskDef.Resources,
+		NetworkMode:    taskDef.NetworkMode,
+		ReadOnlyRootFS: taskDef.ReadOnlyRootFS,
 	}, nil
-}
-
-// ToDTO returns a copy suitable for JSON serialization over the wire.
-func (a *TaskAssignment) ToDTO() TaskAssignment {
-	return *a
 }
 
 // RunResult is returned by RunCommand after a command finishes.
@@ -96,30 +103,42 @@ type RunResult struct {
 	ExecutorType    string // "local" or "docker"
 }
 
-const outputDrainGracePeriod = time.Second
+const (
+	outputDrainGracePeriod  = time.Second
+	processTerminationGrace = 2 * time.Second
+)
 
-func killLocalProcessGroup(cmd *exec.Cmd) error {
-	if cmd == nil || cmd.Process == nil {
-		return os.ErrProcessDone
-	}
-	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+func terminateLocalProcessGroup(cmd *exec.Cmd) error {
+	group := -cmd.Process.Pid
+	if err := syscall.Kill(group, syscall.SIGTERM); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
 		return cmd.Process.Kill()
 	}
-	return nil
-}
 
-// killLocalProcess terminates a running local process and its entire process
-// group, then closes the pipe reader to unblock the output scanner goroutine.
-func killLocalProcess(cmd *exec.Cmd, pr *os.File) {
-	_ = killLocalProcessGroup(cmd)
-	if pr != nil {
-		pr.Close()
+	grace := time.NewTimer(processTerminationGrace)
+	defer grace.Stop()
+	check := time.NewTicker(20 * time.Millisecond)
+	defer check.Stop()
+	for {
+		select {
+		case <-check.C:
+			if errors.Is(syscall.Kill(group, 0), syscall.ESRCH) {
+				return nil
+			}
+		case <-grace.C:
+			if err := syscall.Kill(group, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				return cmd.Process.Kill()
+			}
+			return nil
+		}
 	}
 }
 
 // RunCommand executes cmdStr in a shell subprocess, optionally bounded by
-// timeoutSecs (0 = no timeout beyond the parent ctx). extraEnv is the full
-// environment slice (os.Environ() + extras already merged by caller).
+// timeoutSecs (0 = no timeout beyond the parent ctx). extraEnv augments the
+// minimal local environment.
 //
 // onLine, if non-nil, is called synchronously for each line of combined
 // stdout+stderr output as it arrives.
@@ -140,15 +159,13 @@ func RunCommand(ctx context.Context, cmdStr string, extraEnv []string, timeoutSe
 	}
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, "sh", "-c", cmdStr)
+	cmd := exec.CommandContext(cmdCtx, "/bin/sh", "-c", cmdStr)
 
 	// Place the child in its own process group so that killing the group also
 	// terminates any subprocesses spawned by the shell command.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	if len(extraEnv) > 0 {
-		cmd.Env = extraEnv
-	}
+	cmd.Env = append(hostEnvironment([]string{"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"}), extraEnv...)
 
 	// Use an os.Pipe so both stdout and stderr flow into a single *os.File.
 	// Because cmd.Stdout is an *os.File, exec does NOT start an internal copy
@@ -160,7 +177,7 @@ func RunCommand(ctx context.Context, cmdStr string, extraEnv []string, timeoutSe
 	cmd.Stdout = pw
 	cmd.Stderr = pw
 	cmd.Cancel = func() error {
-		return killLocalProcessGroup(cmd)
+		return terminateLocalProcessGroup(cmd)
 	}
 
 	startTime := time.Now()
@@ -179,19 +196,12 @@ func RunCommand(ctx context.Context, cmdStr string, extraEnv []string, timeoutSe
 		onStart(cmd, pr)
 	}
 
-	var buf strings.Builder
+	var output string
+	var outputErr error
 	scanDone := make(chan struct{})
 	go func() {
 		defer close(scanDone)
-		scanner := bufio.NewScanner(pr)
-		scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
-		for scanner.Scan() {
-			line := scanner.Text()
-			buf.WriteString(line + "\n")
-			if onLine != nil {
-				onLine(line)
-			}
-		}
+		output, outputErr = readTaskOutput(pr, onLine)
 	}()
 
 	runErr := cmd.Wait()
@@ -212,7 +222,7 @@ func RunCommand(ctx context.Context, cmdStr string, extraEnv []string, timeoutSe
 	pr.Close()
 
 	result := RunResult{
-		Output:       buf.String(),
+		Output:       output,
 		TimedOut:     cmdCtx.Err() == context.DeadlineExceeded,
 		DurationMs:   durationMs,
 		ExecutorType: "local",
@@ -235,5 +245,8 @@ func RunCommand(ctx context.Context, cmdStr string, extraEnv []string, timeoutSe
 		}
 	}
 
+	if outputErr != nil && !errors.Is(outputErr, os.ErrClosed) {
+		runErr = errors.Join(runErr, fmt.Errorf("read task output: %w", outputErr))
+	}
 	return result, runErr
 }

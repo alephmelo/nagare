@@ -1,0 +1,39 @@
+id: container_demo
+description: "Runs Python inside a pinned Docker image with CPU and memory limits."
+schedule: "workflow_dispatch"
+tasks:
+  - id: run_python
+    type: command
+    # Docker pulls the same multi-platform image manifest on each worker.
+    image: "python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c"
+    network_mode: none
+    read_only_rootfs: true
+    resources:
+      cpus: "1.0"
+      memory: "256m"
+    env:
+      MESSAGE: "hello from nagare"
+    command: |
+      python3 - <<'EOF'
+      import os
+
+      print("Processed:", os.environ["MESSAGE"].upper())
+      EOF
+
+  # Optional GPU task.
+  # Uncomment this task on a host that has an NVIDIA GPU and the nvidia-container-toolkit.
+  # Only workers started with --pools gpu will pick up this task (via pool: gpu).
+  #
+  # - id: gpu_inference
+  #   type: command
+  #   pool: gpu
+  #   image: "nvidia/cuda:12.3.1-base-ubuntu22.04"
+  #   resources:
+  #     cpus: "2.0"
+  #     memory: "4g"
+  #     gpus: "all"      # pass through all available GPUs; use "1", "2", … for a specific count
+  #   command: |
+  #     nvidia-smi
+  #     echo "GPU inference complete"
+  #   depends_on:
+  #     - run_python

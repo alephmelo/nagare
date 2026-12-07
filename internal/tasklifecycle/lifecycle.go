@@ -61,6 +61,8 @@ type store interface {
 		[]models.TaskInstance,
 		time.Time,
 	) (models.GuardedTaskPromotionResult, error)
+	PromoteTaskAttemptsForRunSnapshot(string, []string, models.RunStatus, []models.TaskInstance, time.Time) (models.GuardedTaskPromotionResult, error)
+	TaskAttemptHasRunStatus(string, models.TaskStatus, models.RunStatus) (bool, error)
 	StartMapSetupForRunSnapshot(
 		string,
 		string,
@@ -73,9 +75,15 @@ type store interface {
 	RetryCurrentTaskAttemptPending(string, string, time.Time) (models.CurrentAttemptResult, error)
 }
 
-type Lifecycle struct{ store store }
+type Lifecycle struct {
+	store            store
+	progressNotifier func()
+}
 
 func New(store store) *Lifecycle { return &Lifecycle{store: store} }
+
+// SetProgressNotifier configures a non-blocking wakeup before workers start.
+func (l *Lifecycle) SetProgressNotifier(notify func()) { l.progressNotifier = notify }
 
 type Completion struct {
 	AttemptID   string
@@ -273,6 +281,15 @@ func (l *Lifecycle) PromoteGuarded(
 	return guardedDisposition(target.ID, "promote", result)
 }
 
+// PromoteBatchGuarded promotes attempts selected by the same evaluation.
+func (l *Lifecycle) PromoteBatchGuarded(runID string, attempts []string, status models.RunStatus, observed []models.TaskInstance, at time.Time) (Disposition, error) {
+	result, err := l.store.PromoteTaskAttemptsForRunSnapshot(runID, attempts, status, observed, at)
+	if err != nil {
+		return 0, err
+	}
+	return guardedDisposition(runID, "promote batch", result)
+}
+
 // StartSetupGuarded atomically persists the exact map binding and takes
 // scheduler setup ownership only while the observed running run and complete
 // latest-attempt snapshot remain current.
@@ -320,16 +337,7 @@ func guardedDisposition(
 }
 
 func (l *Lifecycle) guardReplay(attempt *models.TaskInstance) (bool, error) {
-	return l.store.CompareAndSetTaskAttemptForRunStatus(
-		attempt.ID,
-		attempt.Status,
-		models.RunRunning,
-		models.TaskAttemptMutation{
-			Status:    attempt.Status,
-			UpdatedAt: attempt.UpdatedAt,
-			StartedAt: attempt.StartedAt,
-		},
-	)
+	return l.store.TaskAttemptHasRunStatus(attempt.ID, attempt.Status, models.RunRunning)
 }
 
 func (l *Lifecycle) Complete(input Completion) (Disposition, error) {
@@ -337,7 +345,11 @@ func (l *Lifecycle) Complete(input Completion) (Disposition, error) {
 	if err != nil {
 		return 0, err
 	}
-	return l.completeObserved(attempt, input)
+	disposition, err := l.completeObserved(attempt, input)
+	if disposition == Applied && err == nil && l.progressNotifier != nil {
+		l.progressNotifier()
+	}
+	return disposition, err
 }
 
 // CancelAttempt cancels one exact persisted attempt. It never resolves the
@@ -486,7 +498,7 @@ func completionStatus(attempt int, input Completion) models.TaskStatus {
 
 func isCompleted(status models.TaskStatus) bool {
 	switch status {
-	case models.TaskSuccess, models.TaskFailed, models.TaskUpForRetry:
+	case models.TaskSuccess, models.TaskFailed, models.TaskUpForRetry, models.TaskSkipped:
 		return true
 	default:
 		return false
@@ -495,7 +507,7 @@ func isCompleted(status models.TaskStatus) bool {
 
 func isCancellable(status models.TaskStatus) bool {
 	switch status {
-	case models.TaskPending, models.TaskQueued, models.TaskRunning, models.TaskUpForRetry:
+	case models.TaskPending, models.TaskQueued, models.TaskRunning, models.TaskWaiting, models.TaskUpForRetry:
 		return true
 	default:
 		return false

@@ -1,0 +1,24 @@
+id: webhook_demo
+description: "A DAG triggered by a GitHub-like webhook payload"
+schedule: "workflow_dispatch"
+trigger:
+  type: webhook
+  path: "/api/webhooks/github"
+  method: "POST"
+  # Set this variable on the Nagare master. Configure the sender with the
+  # same signing secret and send its HMAC in the X-Hub-Signature-256 header.
+  secret_env: "NAGARE_WEBHOOK_GITHUB_SECRET"
+  #
+  # signature_header: "X-Hub-Signature-256"  # Optional override; defaults to X-Hub-Signature-256.
+  extract_payload:
+    COMMIT_AUTHOR: ".pusher.name"
+    COMMIT_HASH: ".head_commit.id"
+    REPO_NAME: ".repository.full_name"
+tasks:
+  - id: print_payload
+    type: command
+    command: |
+      echo "Received Webhook!"
+      echo "Repo: $REPO_NAME"
+      echo "Author: $COMMIT_AUTHOR"
+      echo "Commit: $COMMIT_HASH"

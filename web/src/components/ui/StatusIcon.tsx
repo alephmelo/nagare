@@ -1,5 +1,12 @@
 import { ThemeIcon, Loader, MantineSize } from "@mantine/core";
-import { IconCheck, IconX, IconClock, IconPlayerStop, IconAlertCircle } from "@tabler/icons-react";
+import {
+  IconCheck,
+  IconX,
+  IconClock,
+  IconPlayerStop,
+  IconAlertCircle,
+  IconPlayerSkipForward,
+} from "@tabler/icons-react";
 import { getStatusColor } from "./StatusBadge";
 
 interface StatusIconProps {
@@ -34,7 +41,7 @@ export function StatusIcon({ status, size = "md" }: StatusIconProps) {
     );
   }
 
-  if (s === "queued" || s === "up_for_retry") {
+  if (s === "pending" || s === "queued" || s === "up_for_retry" || s === "waiting") {
     return (
       <ThemeIcon color={getStatusColor(s)} variant="light" size={size} radius="xl">
         <IconClock size={14} />
@@ -42,10 +49,10 @@ export function StatusIcon({ status, size = "md" }: StatusIconProps) {
     );
   }
 
-  if (s === "cancelled") {
+  if (s === "cancelled" || s === "skipped") {
     return (
       <ThemeIcon color="gray" variant="light" size={size} radius="xl">
-        <IconPlayerStop size={14} />
+        {s === "skipped" ? <IconPlayerSkipForward size={14} /> : <IconPlayerStop size={14} />}
       </ThemeIcon>
     );
   }

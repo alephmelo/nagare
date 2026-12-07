@@ -1,0 +1,19 @@
+id: sample_loop
+description: "A DAG using with_items to run a task for each dataset."
+schedule: "workflow_dispatch"
+tasks:
+  - id: download_file
+    type: command
+    command: |
+      echo "Downloading $NAGARE_MAP_ITEM..."
+      sleep 2
+    with_items:
+      - "dataset_A"
+      - "dataset_B"
+      - "dataset_C"
+
+  - id: process_all
+    type: command
+    command: "echo 'All downloads finished successfully!'"
+    depends_on:
+      - download_file

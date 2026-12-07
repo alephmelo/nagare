@@ -15,6 +15,7 @@ builds:
       - CGO_ENABLED=1
     flags:
       - -trimpath
+      - -tags=frontend
     ldflags:
       - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.Date}}
     goos:

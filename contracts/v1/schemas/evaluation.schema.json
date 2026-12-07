@@ -64,7 +64,9 @@
             },
             "uniqueItems": true
           }
-        }
+        },
+        "if": {"properties": {"verdict": {"const": "passed"}}},
+        "then": {"properties": {"evidence": {"minItems": 1}}}
       }
     },
     "verdict": {
@@ -72,6 +74,14 @@
     },
     "completed_at": {
       "$ref": "common.schema.json#/$defs/timestamp"
+    }
+  },
+  "if": {"properties": {"verdict": {"const": "passed"}}},
+  "then": {
+    "properties": {
+      "criteria": {
+        "items": {"properties": {"verdict": {"const": "passed"}}}
+      }
     }
   }
 }

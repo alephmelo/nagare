@@ -1,15 +1,17 @@
 package scheduler
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"os"
-	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/alephmelo/nagare/internal/config"
 	"github.com/alephmelo/nagare/internal/logbroker"
 	"github.com/alephmelo/nagare/internal/models"
 	"github.com/alephmelo/nagare/internal/tasklifecycle"
@@ -18,15 +20,28 @@ import (
 
 // Scheduler manages the ingestion of DAGs and the scheduling of runs
 type Scheduler struct {
-	store       *models.Store
-	broker      *logbroker.Broker
-	mu          sync.RWMutex
-	dags        map[string]*models.DAGDef
-	lastExec    map[string]time.Time
-	dagErrors   map[string]string
-	pausedDAGs  map[string]bool // dag IDs that are paused; protected by mu
-	lifecycle   attemptLifecycle
-	orchestrate sync.Mutex
+	store            *models.Store
+	progressNotifier func()
+	maxMapItems      int
+	loadMu           sync.Mutex
+	tickMu           sync.Mutex
+	stopMu           sync.Mutex
+	executorStops    stopRequests
+	taskStopper      taskStopper
+	sources          map[string]string
+	dagFiles         map[string]cachedDAGFile
+	webhooks         map[webhookRoute]*models.DAGDef
+	cronSchedules    map[string]cron.Schedule
+	broker           *logbroker.Broker
+	mu               sync.RWMutex
+	dags             map[string]*models.DAGDef
+	lastExec         map[string]time.Time
+	dagErrors        map[string]string
+	pausedDAGs       map[string]bool // dag IDs that are paused; protected by mu
+	lifecycle        attemptLifecycle
+	runLocksMu       sync.Mutex
+	runLocks         map[string]*runLock
+	lastRunNumber    atomic.Int64
 }
 
 // RetryKindUnresolvedError means the scheduler cannot prove whether a persisted
@@ -83,12 +98,14 @@ func NewScheduler(store *models.Store) *Scheduler {
 // lifecycle shared by all production attempt orchestrators.
 func NewSchedulerWithLifecycle(store *models.Store, lifecycle *tasklifecycle.Lifecycle) *Scheduler {
 	s := &Scheduler{
-		store:      store,
-		lifecycle:  lifecycle,
-		dags:       make(map[string]*models.DAGDef),
-		lastExec:   make(map[string]time.Time),
-		dagErrors:  make(map[string]string),
-		pausedDAGs: make(map[string]bool),
+		store:       store,
+		maxMapItems: config.DefaultMaxMapItems,
+		runLocks:    make(map[string]*runLock),
+		lifecycle:   lifecycle,
+		dags:        make(map[string]*models.DAGDef),
+		lastExec:    make(map[string]time.Time),
+		dagErrors:   make(map[string]string),
+		pausedDAGs:  make(map[string]bool),
 	}
 
 	// Load persisted paused states so they survive restarts.
@@ -101,128 +118,12 @@ func NewSchedulerWithLifecycle(store *models.Store, lifecycle *tasklifecycle.Lif
 	return s
 }
 
-// GetDAGs returns the loaded DAG definitions
-func (s *Scheduler) GetDAGs() map[string]*models.DAGDef {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.dags
-}
+var schedulerCronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
 
-// IsDAGPaused reports whether the given DAG is currently paused.
-func (s *Scheduler) IsDAGPaused(dagID string) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.pausedDAGs[dagID]
-}
-
-// PauseDAG pauses a DAG so its cron schedule no longer fires.
-// Manual triggers are still allowed while a DAG is paused.
-func (s *Scheduler) PauseDAG(dagID string) error {
-	s.mu.Lock()
-	if _, ok := s.dags[dagID]; !ok {
-		s.mu.Unlock()
-		return fmt.Errorf("DAG %s not found", dagID)
-	}
-	s.pausedDAGs[dagID] = true
-	s.mu.Unlock()
-
-	return s.store.SetDAGPaused(dagID, true)
-}
-
-// ActivateDAG resumes a previously paused DAG.
-func (s *Scheduler) ActivateDAG(dagID string) error {
-	s.mu.Lock()
-	if _, ok := s.dags[dagID]; !ok {
-		s.mu.Unlock()
-		return fmt.Errorf("DAG %s not found", dagID)
-	}
-	delete(s.pausedDAGs, dagID)
-	s.mu.Unlock()
-
-	return s.store.SetDAGPaused(dagID, false)
-}
-
-// GetDAGErrors returns the map of file paths to validation errors
-func (s *Scheduler) GetDAGErrors() map[string]string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.dagErrors
-}
-
-// LoadDAGs parses YAML files from a directory and loads them into memory
-func (s *Scheduler) LoadDAGs(dirPath string) error {
-	log.Printf("Loading DAGs from %s", dirPath)
-
-	entries, err := os.ReadDir(dirPath)
-	if err != nil {
-		return err
-	}
-
-	// Reset dag errors on each load to clear resolved issues
-	newErrors := make(map[string]string)
-	newDags := make(map[string]*models.DAGDef)
-
-	for _, entry := range entries {
-		if !entry.IsDir() && filepath.Ext(entry.Name()) == ".yaml" {
-			filePath := filepath.Join(dirPath, entry.Name())
-			content, err := os.ReadFile(filePath)
-			if err != nil {
-				errMsg := fmt.Sprintf("Failed to read: %v", err)
-				log.Printf("%s: %s", filePath, errMsg)
-				newErrors[entry.Name()] = errMsg
-				continue
-			}
-
-			dag, err := models.ParseDAG(content)
-			if err != nil {
-				errMsg := fmt.Sprintf("Failed to parse YAML: %v", err)
-				log.Printf("%s: %s", filePath, errMsg)
-				newErrors[entry.Name()] = errMsg
-				continue
-			}
-
-			if err := dag.Validate(); err != nil {
-				errMsg := fmt.Sprintf("Validation failed: %v", err)
-				log.Printf("%s: %s", filePath, errMsg)
-				newErrors[entry.Name()] = errMsg
-				continue
-			}
-
-			// Check for duplicate DAG IDs across different files
-			if _, exists := newDags[dag.ID]; exists {
-				errMsg := fmt.Sprintf("Conflict: DAG ID '%s' is already defined by another loaded file.", dag.ID)
-				log.Printf("%s: %s", filePath, errMsg)
-				newErrors[entry.Name()] = errMsg
-				continue
-			}
-
-			newDags[dag.ID] = dag
-			log.Printf("Loaded DAG: %s", dag.ID)
-		}
-	}
-
-	// Safely swap the maps
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.dags = newDags
-	s.dagErrors = newErrors
-
-	// Initialize lastExec for new DAGs to now so they wait for their first natural cron interval.
-	// Setting this to the past caused all scheduled DAGs to fire simultaneously on boot,
-	// saturating the worker pool and freezing the process on startup.
-	for id := range s.dags {
-		if _, exists := s.lastExec[id]; !exists {
-			s.lastExec[id] = time.Now()
-		}
-	}
-
-	return nil
-}
-
-// Tick evaluates schedules and triggers new runs if necessary
+// Tick evaluates schedules and triggers new runs if necessary.
 func (s *Scheduler) Tick() error {
-	parser := cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
+	s.tickMu.Lock()
+	defer s.tickMu.Unlock()
 	now := time.Now()
 
 	type scheduledRun struct {
@@ -240,10 +141,14 @@ func (s *Scheduler) Tick() error {
 			continue // Skip scheduling for paused DAGs
 		}
 
-		sched, err := parser.Parse(dag.Schedule)
-		if err != nil {
-			log.Printf("Invalid cron schedule for DAG %s: %v", dag.ID, err)
-			continue
+		sched := s.cronSchedules[dag.ID]
+		if sched == nil {
+			var err error
+			sched, err = schedulerCronParser.Parse(dag.Schedule)
+			if err != nil {
+				log.Printf("Invalid cron schedule for DAG %s: %v", dag.ID, err)
+				continue
+			}
 		}
 
 		lastRunTime := s.lastExec[dag.ID]
@@ -258,32 +163,64 @@ func (s *Scheduler) Tick() error {
 				// it after releasing the DAG registry lock so creation can use
 				// the same orchestration serialization as retries and cancels.
 				currRunTime := nextRunTime
-				for now.After(currRunTime) || now.Equal(currRunTime) {
+				for count := 0; count < 20 && !currRunTime.After(now); count++ {
 					scheduledRuns = append(scheduledRuns, scheduledRun{dag: dag, execDate: currRunTime})
-					s.lastExec[dag.ID] = currRunTime
 					currRunTime = sched.Next(currRunTime)
 				}
 			} else {
 				// No catchup: trigger single run, advance lastExec to now
 				scheduledRuns = append(scheduledRuns, scheduledRun{dag: dag, execDate: now})
-				s.lastExec[dag.ID] = now
 			}
 		}
 	}
 	s.mu.Unlock()
 
+	failed := make(map[string]bool)
 	for _, scheduled := range scheduledRuns {
-		if _, err := s.createRun(scheduled.dag, "scheduled", scheduled.execDate, nil); err != nil {
-			log.Printf("Cron failed to trigger %s at %v: %v", scheduled.dag.ID, scheduled.execDate, err)
+		id := scheduled.dag.ID
+		if failed[id] {
+			continue
 		}
+		run, err := s.createRun(scheduled.dag, "scheduled", scheduled.execDate, nil)
+		if err != nil {
+			log.Printf("Cron failed to trigger %s at %v: %v", id, scheduled.execDate, err)
+		}
+		if run == nil {
+			failed[id] = true
+			continue
+		}
+		s.mu.Lock()
+		s.lastExec[id] = scheduled.execDate
+		s.mu.Unlock()
 	}
+	return s.Progress()
+}
 
-	// Now promote any pending tasks whose dependencies are met
-	if err := s.PromotePendingTasks(); err != nil {
-		log.Printf("Error promoting pending tasks: %v", err)
+// SetProgressNotifier configures a non-blocking wakeup before the scheduler starts.
+func (s *Scheduler) SetProgressNotifier(notify func()) { s.progressNotifier = notify }
+
+// RequestProgress wakes the scheduler after an external event or run change.
+func (s *Scheduler) RequestProgress() {
+	if s.progressNotifier != nil {
+		s.progressNotifier()
 	}
+}
 
-	return s.evaluateRunCompletions()
+// SetMaxMapItems caps the number of tasks materialized by one map.
+func (s *Scheduler) SetMaxMapItems(limit int) {
+	if limit > 0 {
+		s.maxMapItems = limit
+	}
+}
+
+// Progress reconciles tasks and run outcomes without reevaluating cron schedules.
+func (s *Scheduler) Progress() error {
+	promoteErr := s.PromotePendingTasks()
+	resolved, waitErr := s.store.ReconcileEventWaits(context.Background(), time.Now().UTC())
+	if resolved > 0 {
+		s.RequestProgress()
+	}
+	return errors.Join(promoteErr, waitErr, s.evaluateRunCompletions(), s.flushExecutorStops())
 }
 
 func (s *Scheduler) evaluateRunCompletions() error {
@@ -297,32 +234,74 @@ func (s *Scheduler) PromotePendingTasks() error {
 
 // TriggerDAG forcefully instantiates a new run of a DAG manually bypassing cron
 func (s *Scheduler) TriggerDAG(dagID string, triggerType string, conf map[string]string) (*models.DagRun, error) {
-	s.mu.RLock()
-	dag, exists := s.dags[dagID]
-	s.mu.RUnlock()
+	return s.TriggerDAGWithInputs(dagID, triggerType, conf, nil)
+}
 
-	if !exists {
+// TriggerDAGWithInputs freezes the JSON inputs on the run when it is created.
+func (s *Scheduler) TriggerDAGWithInputs(dagID, triggerType string, conf map[string]string, inputs json.RawMessage) (*models.DagRun, error) {
+	dag, ok := s.GetDAG(dagID)
+	if !ok {
 		return nil, fmt.Errorf("DAG %s not found in memory map", dagID)
 	}
+	return s.createRunWithInputs(dag, triggerType, time.Now(), conf, inputs)
+}
 
-	return s.createRun(dag, triggerType, time.Now(), conf)
+// TriggerDAGForAttempt triggers a child only while its exact parent attempt
+// and run are running, serialized against scheduler cancellation.
+func (s *Scheduler) TriggerDAGForAttempt(attemptID, dagID string) (*models.DagRun, error) {
+	attempt, err := s.store.GetTaskInstance(attemptID)
+	if err != nil {
+		return nil, err
+	}
+	defer s.lockRun(attempt.RunID)()
+	attempt, err = s.store.GetTaskInstance(attemptID)
+	if err != nil {
+		return nil, err
+	}
+	parent, err := s.store.GetDagRun(attempt.RunID)
+	if err != nil {
+		return nil, err
+	}
+	if attempt.Status != models.TaskRunning || parent.Status != models.RunRunning {
+		return nil, fmt.Errorf("trigger attempt %s is no longer active", attemptID)
+	}
+	dag, ok := s.GetDAG(dagID)
+	if !ok {
+		return nil, fmt.Errorf("DAG %s not found", dagID)
+	}
+	parentDAG, ok := s.GetDAG(parent.DAGID)
+	if !ok {
+		return nil, fmt.Errorf("parent DAG %s is unavailable", parent.DAGID)
+	}
+	def := parentDAG.FindTask(attempt.TaskID)
+	if def == nil || def.Type != "trigger_dag" || def.DagID != dagID {
+		return nil, fmt.Errorf("trigger attempt %s no longer matches DAG %s", attemptID, dagID)
+	}
+	inputs, err := childInputs(parent.Inputs, def.ChildInputs)
+	if err != nil {
+		return nil, err
+	}
+	return s.createRunWithInputs(dag, "triggered", time.Now(), nil, inputs)
 }
 
 func (s *Scheduler) createRun(dag *models.DAGDef, triggerType string, execDate time.Time, conf map[string]string) (*models.DagRun, error) {
-	s.orchestrate.Lock()
-	defer s.orchestrate.Unlock()
+	return s.createRunWithInputs(dag, triggerType, execDate, conf, nil)
+}
 
-	now := time.Now()
+func (s *Scheduler) createRunWithInputs(dag *models.DAGDef, triggerType string, execDate time.Time, conf map[string]string, inputs json.RawMessage) (*models.DagRun, error) {
+	now := time.Now().UTC()
 	run := &models.DagRun{
-		ID:          fmt.Sprintf("%s_%d", dag.ID, now.UnixNano()),
+		ID:          s.runID(dag.ID, now),
 		DAGID:       dag.ID,
 		Status:      models.RunRunning,
-		ExecDate:    execDate,
+		ExecDate:    execDate.UTC(),
 		TriggerType: triggerType,
 		Conf:        conf,
+		Inputs:      inputs,
 		CreatedAt:   now,
 	}
 
+	defer s.lockRun(run.ID)()
 	tasks := make([]models.TaskInstance, 0, len(dag.Tasks))
 	for _, tDef := range dag.Tasks {
 		tasks = append(tasks, models.TaskInstance{
@@ -338,20 +317,30 @@ func (s *Scheduler) createRun(dag *models.DAGDef, triggerType string, execDate t
 	if err := s.store.CreateDagRunWithTasks(run, tasks); err != nil {
 		return nil, fmt.Errorf("materialize DagRun %s: %w", dag.ID, err)
 	}
+	s.RequestProgress()
 	if err := s.applyProgressionIntentLocked(
-		run, dag, tasks, now.UTC(), progressionInitialization,
+		run, dag, tasks, now, progressionInitialization,
 	); err != nil {
-		return nil, fmt.Errorf("initialize DagRun %s: %w", run.ID, err)
+		return run, fmt.Errorf("initialize DagRun %s: %w", run.ID, err)
 	}
 
 	return run, nil
 }
 
+func (s *Scheduler) runID(dagID string, now time.Time) string {
+	for {
+		previous := s.lastRunNumber.Load()
+		next := max(previous+1, now.UnixNano())
+		if s.lastRunNumber.CompareAndSwap(previous, next) {
+			return fmt.Sprintf("%s_%d", dagID, next)
+		}
+	}
+}
+
 // RetryTask creates a new attempt for a failed/succeeded task rather than
 // overwriting the existing row, preserving the full attempt history.
 func (s *Scheduler) RetryTask(runID, taskID string) error {
-	s.orchestrate.Lock()
-	defer s.orchestrate.Unlock()
+	defer s.lockRun(runID)()
 
 	resolvedTaskID, err := s.ResolveTaskID(runID, taskID)
 	if err != nil {
@@ -402,6 +391,7 @@ func (s *Scheduler) RetryTask(runID, taskID string) error {
 		return fmt.Errorf("progress retried dag run %s: %w", runID, err)
 	}
 
+	s.RequestProgress()
 	log.Printf("Staged retry for task %s on run %s", taskID, runID)
 	return nil
 }
@@ -411,8 +401,7 @@ func (s *Scheduler) RetryTask(runID, taskID string) error {
 // due time as the lifecycle serialization time, so a later cancellation wins
 // even if it races this method from another scheduler process.
 func (s *Scheduler) RetryTaskAutomatically(expected models.TaskInstance, retryDelay time.Duration, now time.Time) error {
-	s.orchestrate.Lock()
-	defer s.orchestrate.Unlock()
+	defer s.lockRun(expected.RunID)()
 
 	persisted, err := s.store.GetTaskInstance(expected.ID)
 	if err != nil {
@@ -481,7 +470,7 @@ func (s *Scheduler) progressRetryLocked(runID string, now time.Time, manual bool
 	if manual {
 		intent = progressionManualRetry
 	}
-	tasks, err := s.store.GetLatestTaskAttempts(runID)
+	tasks, err := s.store.GetLatestTaskAttemptStates(runID)
 	if err != nil {
 		return err
 	}
@@ -511,7 +500,7 @@ func (s *Scheduler) retryUsesPendingSuccessor(current models.TaskInstance) (bool
 		// attempts even though their public IDs are derived from a map parent.
 		def := dag.FindTask(current.TaskID)
 		if def != nil {
-			return def.Type == "map", nil
+			return def.Type == "map" || def.Type == "wait_event" || def.When != nil, nil
 		}
 		if current.TaskID != models.BaseTaskID(current.TaskID) &&
 			current.ItemValue != nil &&
@@ -570,7 +559,7 @@ func (s *Scheduler) cancelledAttemptOwnsMapChildren(
 	s.mu.RUnlock()
 	if dag != nil {
 		if def := dag.FindTask(current.TaskID); def != nil {
-			return def.Type == "map", nil
+			return def.Type == "map" || def.Type == "wait_event" || def.When != nil, nil
 		}
 		if current.TaskID != models.BaseTaskID(current.TaskID) &&
 			s.isStoredMapChild(dag, current.TaskID) {
@@ -605,219 +594,4 @@ func (s *Scheduler) hasRetrySuccessor(runID, taskID string, pendingSuccessor boo
 	}
 	latest := attempts[len(attempts)-1]
 	return latest.Attempt > 1 && latest.Status == want, nil
-}
-
-// CancelTask resolves a public logical task to its exact current persisted
-// attempt. Replays retry the same exact local stop after durable authorization.
-func (s *Scheduler) CancelTask(runID, taskID string, pool interface {
-	KillTask(string) error
-}) error {
-	s.orchestrate.Lock()
-	defer s.orchestrate.Unlock()
-	return s.cancelTaskLocked(runID, taskID, pool)
-}
-
-func (s *Scheduler) cancelTaskLocked(runID, taskID string, pool interface {
-	KillTask(string) error
-}) error {
-	durableErr, followupErr := s.cancelTaskLockedDetailed(runID, taskID, pool)
-	if durableErr == nil {
-		if progressErr := s.progressCancellationLocked(runID, time.Now().UTC()); progressErr != nil {
-			durableErr = fmt.Errorf("progress cancelled task run %s: %w", runID, progressErr)
-		}
-	}
-	return errors.Join(durableErr, followupErr)
-}
-
-func (s *Scheduler) cancelTaskLockedDetailed(runID, taskID string, pool interface {
-	KillTask(string) error
-}) (durableErr, followupErr error) {
-	resolvedTaskID, err := s.ResolveTaskID(runID, taskID)
-	if err != nil {
-		return fmt.Errorf("resolve task %s: %w", taskID, err), nil
-	}
-	taskID = resolvedTaskID
-	result, err := s.lifecycle.CancelCurrentAttempt(runID, taskID, time.Now())
-	if err != nil {
-		return fmt.Errorf("durably cancel task %s: %w", taskID, err), nil
-	}
-	if result.Disposition != tasklifecycle.Applied && result.Disposition != tasklifecycle.AlreadyApplied {
-		return fmt.Errorf("cancel task %s returned unknown disposition %d", taskID, result.Disposition), nil
-	}
-
-	var durableErrs []error
-	var followupErrs []error
-	attempt, readErr := s.store.GetTaskInstance(result.AttemptID)
-	if readErr != nil {
-		followupErrs = append(followupErrs,
-			fmt.Errorf("reload cancelled attempt %s: %w", result.AttemptID, readErr))
-	} else if attempt.Status != models.TaskCancelled {
-		followupErrs = append(followupErrs,
-			fmt.Errorf("cancelled attempt %s has authoritative status %s", result.AttemptID, attempt.Status))
-	} else {
-		isMapParent, mapErr := s.cancelledAttemptOwnsMapChildren(*attempt)
-		if mapErr != nil {
-			durableErrs = append(durableErrs,
-				fmt.Errorf("resolve mapped children for cancelled attempt %s: %w", result.AttemptID, mapErr))
-		} else if isMapParent {
-			cascadeDurableErr, cascadeFollowupErr := s.cancelMapChildrenLocked(
-				runID, taskID, attempt.Attempt, pool,
-			)
-			if cascadeDurableErr != nil {
-				durableErrs = append(durableErrs,
-					fmt.Errorf("cancel mapped children for attempt %s: %w", result.AttemptID, cascadeDurableErr))
-			}
-			if cascadeFollowupErr != nil {
-				followupErrs = append(followupErrs,
-					fmt.Errorf("stop mapped children for attempt %s: %w", result.AttemptID, cascadeFollowupErr))
-			}
-		}
-	}
-	if pool != nil {
-		if stopErr := pool.KillTask(result.AttemptID); stopErr != nil {
-			followupErrs = append(followupErrs,
-				fmt.Errorf("stop cancelled attempt %s: %w", result.AttemptID, stopErr))
-		}
-	}
-	return errors.Join(durableErrs...), errors.Join(followupErrs...)
-}
-
-// cancelPersistedAttemptLockedDetailed is the DAG-independent cancellation
-// path used by whole-run cancellation. The caller has already selected the
-// exact latest persisted attempt, so no public-ID or DAG resolution is needed.
-func (s *Scheduler) cancelPersistedAttemptLockedDetailed(attempt models.TaskInstance, pool interface {
-	KillTask(string) error
-}) (durableErr, followupErr error) {
-	disposition, err := s.lifecycle.CancelAttempt(attempt.ID, time.Now())
-	if err != nil {
-		return fmt.Errorf("durably cancel exact attempt %s: %w", attempt.ID, err), nil
-	}
-	if disposition != tasklifecycle.Applied && disposition != tasklifecycle.AlreadyApplied {
-		return fmt.Errorf("cancel exact attempt %s returned unknown disposition %d", attempt.ID, disposition), nil
-	}
-	persisted, err := s.store.GetTaskInstance(attempt.ID)
-	if err != nil {
-		followupErr = fmt.Errorf("reload cancelled exact attempt %s: %w", attempt.ID, err)
-	} else if persisted.Status != models.TaskCancelled {
-		followupErr = fmt.Errorf(
-			"cancelled exact attempt %s has authoritative status %s", attempt.ID, persisted.Status,
-		)
-	}
-	if pool != nil {
-		if err := pool.KillTask(attempt.ID); err != nil {
-			followupErr = errors.Join(followupErr,
-				fmt.Errorf("stop cancelled exact attempt %s: %w", attempt.ID, err))
-		}
-	}
-	return nil, followupErr
-}
-
-// KillDagRun cancels the latest current attempt of every logical task. It
-// converges to a fixed point before terminalizing the run so map reconciliation
-// cannot materialize a child after the cancellation enumeration has passed.
-func (s *Scheduler) KillDagRun(runID string, pool interface {
-	KillTask(string) error
-}) error {
-	s.orchestrate.Lock()
-	defer s.orchestrate.Unlock()
-
-	const maxCancellationPasses = 4096
-	processed := make(map[string]struct{})
-	var durableErrs []error
-	var followupErrs []error
-	for pass := 0; pass < maxCancellationPasses; pass++ {
-		tasks, err := s.store.GetLatestTaskAttempts(runID)
-		if err != nil {
-			durableErrs = append(durableErrs, err)
-			break
-		}
-
-		processedThisPass := false
-		activeRemaining := false
-		for _, ti := range tasks {
-			switch ti.Status {
-			case models.TaskPending, models.TaskQueued, models.TaskRunning, models.TaskUpForRetry:
-				activeRemaining = true
-			case models.TaskCancelled:
-			default:
-				continue
-			}
-			if _, seen := processed[ti.ID]; seen {
-				continue
-			}
-			processed[ti.ID] = struct{}{}
-			processedThisPass = true
-			durableErr, followupErr := s.cancelPersistedAttemptLockedDetailed(ti, pool)
-			if durableErr != nil {
-				durableErrs = append(durableErrs, fmt.Errorf("cancel task %s: %w", ti.TaskID, durableErr))
-			}
-			if followupErr != nil {
-				followupErrs = append(followupErrs, fmt.Errorf("finish cancelling task %s: %w", ti.TaskID, followupErr))
-			}
-		}
-
-		if processedThisPass {
-			// Re-read even after successful writes: another scheduler may have
-			// materialized a child from an observation made before its parent
-			// cancellation committed.
-			continue
-		}
-		if len(durableErrs) != 0 {
-			break
-		}
-		if activeRemaining {
-			durableErrs = append(durableErrs,
-				fmt.Errorf("dag run %s cancellation left an active processed attempt", runID))
-			break
-		}
-
-		run, err := s.store.GetDagRun(runID)
-		if err != nil {
-			durableErrs = append(durableErrs, err)
-			break
-		}
-		if run.Status == models.RunCancelled {
-			return errors.Join(errors.Join(durableErrs...), errors.Join(followupErrs...))
-		}
-		applied, err := s.store.CompareAndSetDagRunStatusForTaskSnapshot(
-			runID,
-			run.Status,
-			models.RunCancelled,
-			time.Now().UTC(),
-			tasks,
-		)
-		if err != nil {
-			durableErrs = append(durableErrs,
-				fmt.Errorf("progress cancelled dag run %s: %w", runID, err))
-			break
-		}
-		if applied {
-			return errors.Join(errors.Join(durableErrs...), errors.Join(followupErrs...))
-		}
-	}
-	if len(durableErrs) == 0 {
-		durableErrs = append(durableErrs, fmt.Errorf(
-			"dag run %s cancellation did not converge after %d passes",
-			runID,
-			maxCancellationPasses,
-		))
-	}
-	return errors.Join(errors.Join(durableErrs...), errors.Join(followupErrs...))
-}
-
-func (s *Scheduler) progressCancellationLocked(runID string, now time.Time) error {
-	run, err := s.store.GetDagRun(runID)
-	if err != nil {
-		return err
-	}
-	s.mu.RLock()
-	dag := s.dags[run.DAGID]
-	s.mu.RUnlock()
-	tasks, err := s.store.GetLatestTaskAttempts(runID)
-	if err != nil {
-		return err
-	}
-	return s.applyProgressionIntentLocked(
-		run, dag, tasks, now, progressionCancellation,
-	)
 }

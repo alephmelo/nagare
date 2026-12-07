@@ -5,15 +5,12 @@
   "nagare": {
     "minimum_version": "0.5.0"
   },
-  "workflows": [
-    "dags/ml-experiment.yaml"
-  ],
-  "assets": [
-    {
-      "path": "evals/model-quality.json",
-      "digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
-    }
-  ],
+  "workflows": {
+    "dags/ml-experiment.yaml": "sha256:55cdf5a637a934ea55f9bbd10c11c743cb0253843541a78388f309933fa8a6f8"
+  },
+  "assets": {
+    "evals/model-quality.json": "sha256:d4d92a6ba92add01bc19cdb3a2f671c4c46e65d5500894ff0a8ac94f0998e775"
+  },
   "bindings": {
     "source": "fixture-experiment-request",
     "agent": "fixture-agent",
@@ -26,21 +23,28 @@
       "name": "dataset",
       "access": "read",
       "constraints": {
-        "datasets": ["configured"]
+        "datasets": [
+          "binary-classification-v1",
+          "binary-classification-v2"
+        ]
       }
     },
     {
       "name": "workspace",
       "access": "write",
       "constraints": {
-        "mode": "isolated"
+        "paths": [
+          "fixture-output/"
+        ]
       }
     },
     {
       "name": "process",
       "access": "execute",
       "constraints": {
-        "commands": ["configured-evaluator"]
+        "commands": [
+          "python -m fixture.evaluate"
+        ]
       }
     }
   ],

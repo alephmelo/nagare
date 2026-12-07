@@ -11,6 +11,7 @@ import (
 type TaskDefinition struct {
 	ID        string
 	DependsOn []string
+	Skip      bool // Condition evaluated against immutable inputs.
 }
 
 type AttemptSnapshot struct {
@@ -40,6 +41,7 @@ type Input struct {
 
 type Plan struct {
 	PromoteAttemptIDs []string
+	SkipAttemptIDs    []string
 	DesiredRunStatus  *models.RunStatus
 }
 
@@ -96,15 +98,11 @@ func Evaluate(input Input) Plan {
 				continue
 			}
 		}
-		ready := true
-		for _, predecessorID := range definition.DependsOn {
-			predecessor, exists := latest[predecessorID]
-			if !exists || predecessor.Status != models.TaskSuccess {
-				ready = false
-				break
-			}
-		}
-		if ready {
+		ready, blocked := dependencyReadiness(definition.DependsOn, latest)
+		switch {
+		case blocked || (ready && definition.Skip):
+			plan.SkipAttemptIDs = append(plan.SkipAttemptIDs, attempt.ID)
+		case ready:
 			promotions[attempt.ID] = struct{}{}
 		}
 	}
@@ -113,7 +111,22 @@ func Evaluate(input Input) Plan {
 		plan.PromoteAttemptIDs = append(plan.PromoteAttemptIDs, attemptID)
 	}
 	sort.Strings(plan.PromoteAttemptIDs)
+	sort.Strings(plan.SkipAttemptIDs)
 	return plan
+}
+
+func dependencyReadiness(dependencies []string, latest map[string]AttemptSnapshot) (ready, skipped bool) {
+	ready = true
+	for _, id := range dependencies {
+		switch latest[id].Status {
+		case models.TaskSkipped:
+			return false, true
+		case models.TaskSuccess:
+		default:
+			ready = false
+		}
+	}
+	return ready, false
 }
 
 func latestAttempts(
@@ -172,7 +185,7 @@ func deriveRunStatus(
 			continue
 		}
 		switch attempt.Status {
-		case models.TaskSuccess:
+		case models.TaskSuccess, models.TaskSkipped:
 		case models.TaskFailed:
 			allSuccess = false
 			anyFailed = true
@@ -211,7 +224,7 @@ func hasDurableRetrySuccessor(latest map[string]AttemptSnapshot) bool {
 			continue
 		}
 		switch attempt.Status {
-		case models.TaskPending, models.TaskQueued, models.TaskRunning:
+		case models.TaskPending, models.TaskQueued, models.TaskRunning, models.TaskWaiting:
 			return true
 		}
 	}

@@ -9,11 +9,11 @@ import (
 	"time"
 
 	"github.com/alephmelo/nagare/internal/models"
+	"github.com/alephmelo/nagare/internal/tasklifecycle"
 )
 
 func TestSchedulerLoadDAGs(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared")
-	defer store.Close()
+	store := openControlStore(t, filepath.Join(t.TempDir(), "scheduler.db"))
 
 	sched := NewScheduler(store)
 
@@ -46,8 +46,7 @@ tasks:
 }
 
 func TestSchedulerTick(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared")
-	defer store.Close()
+	store := openControlStore(t, filepath.Join(t.TempDir(), "scheduler.db"))
 
 	sched := NewScheduler(store)
 
@@ -79,78 +78,67 @@ func TestSchedulerTick(t *testing.T) {
 }
 
 func TestSchedulerConcurrentAccess(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared&mode=memory")
-	defer store.Close()
-
+	store := openControlStore(t, filepath.Join(t.TempDir(), "scheduler.db"))
 	sched := NewScheduler(store)
-	tmpDir := t.TempDir()
-
-	// Write a valid initial DAG
-	initialYaml := []byte(`
-id: concurrent_dag
-description: "Test DAG"
-schedule: "* * * * *"
-tasks:
-  - id: t1
-    type: command
-    command: "echo test"
-`)
-	os.WriteFile(filepath.Join(tmpDir, "test.yaml"), initialYaml, 0644)
-	sched.LoadDAGs(tmpDir)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.yaml")
+	write := func(command string) error {
+		source := fmt.Sprintf("id: hot_reload\nschedule: workflow_dispatch\ntasks:\n  - id: task\n    command: %s\n", command)
+		temp := path + ".tmp"
+		if err := os.WriteFile(temp, []byte(source), 0o600); err != nil {
+			return err
+		}
+		return os.Rename(temp, path)
+	}
+	if err := write("echo initial"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.LoadDAGs(dir); err != nil {
+		t.Fatal(err)
+	}
 
 	var wg sync.WaitGroup
-	stop := make(chan struct{})
-
-	// Spawn 5 reader goroutines
-	for i := 0; i < 5; i++ {
+	start := make(chan struct{})
+	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for {
-				select {
-				case <-stop:
+			<-start
+			for range 10 {
+				snapshot := sched.GetDAGs()
+				dag := snapshot["hot_reload"]
+				if len(snapshot) != 1 || dag == nil || len(dag.Tasks) != 1 {
+					t.Errorf("unexpected hot reload snapshot: %v", snapshot)
 					return
-				default:
-					dags := sched.GetDAGs()
-					_ = len(dags)
-					errs := sched.GetDAGErrors()
-					_ = len(errs)
-					_ = sched.Tick()
-					_ = sched.PromotePendingTasks()
-					time.Sleep(2 * time.Millisecond)
+				}
+				delete(snapshot, "hot_reload") // Snapshots may be edited by callers.
+				if err := sched.Tick(); err != nil {
+					t.Errorf("tick during reload: %v", err)
+					return
 				}
 			}
 		}()
 	}
-
-	// Writer goroutine simulating hot-reloads
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 20; i++ {
-			// rewrite file
-			newYaml := []byte(fmt.Sprintf(`
-id: concurrent_dag_%d
-description: "Test DAG"
-schedule: "* * * * *"
-tasks:
-  - id: t1
-    type: command
-    command: "echo test"
-`, i))
-			os.WriteFile(filepath.Join(tmpDir, "test.yaml"), newYaml, 0644)
-			sched.LoadDAGs(tmpDir)
-			time.Sleep(10 * time.Millisecond)
+	close(start)
+	for i := range 10 {
+		if err := write(fmt.Sprintf("echo update-%d", i)); err != nil {
+			t.Error(err)
+			break
 		}
-		close(stop)
-	}()
-
+		if err := sched.LoadDAGs(dir); err != nil {
+			t.Error(err)
+			break
+		}
+	}
 	wg.Wait()
+	dag, ok := sched.GetDAG("hot_reload")
+	if !ok || dag.Tasks[0].Command != "echo update-9" {
+		t.Fatalf("final loaded DAG = %+v", dag)
+	}
 }
 
 func TestSchedulerTriggerDAG(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared&mode=memory")
-	defer store.Close()
+	store := openControlStore(t, filepath.Join(t.TempDir(), "scheduler.db"))
 
 	sched := NewScheduler(store)
 
@@ -179,8 +167,7 @@ func TestSchedulerTriggerDAG(t *testing.T) {
 }
 
 func TestSchedulerRetryTask(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared&mode=memory")
-	defer store.Close()
+	store := openControlStore(t, filepath.Join(t.TempDir(), "scheduler.db"))
 
 	sched := NewScheduler(store)
 	sched.dags["some_dag"] = &models.DAGDef{
@@ -251,117 +238,49 @@ func TestSchedulerRetryTask(t *testing.T) {
 }
 
 func TestSchedulerAutoRetry(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared&mode=memory")
-	defer store.Close()
-
-	sched := NewScheduler(store)
-
-	now := time.Now()
-	runID := "run_auto_retry"
-	dagID := "retry_dag"
-
-	// Add DAG to memory
-	sched.dags[dagID] = &models.DAGDef{
-		ID:       dagID,
-		Schedule: "* * * * *",
-		Tasks: []models.TaskDef{
-			{
-				ID:                "t1",
-				Retries:           2,
-				RetryDelaySeconds: 1, // 1 second delay for faster tests
-			},
-		},
+	store := openControlStore(t, filepath.Join(t.TempDir(), "scheduler.db"))
+	lifecycle := tasklifecycle.New(store)
+	sched := NewSchedulerWithLifecycle(store, lifecycle)
+	sched.dags["dag"] = &models.DAGDef{
+		ID: "dag", Tasks: []models.TaskDef{{ID: "t1", Retries: 2, RetryDelaySeconds: 1}},
 	}
-
-	// Seed a running DAG, but the task is FAILED
-	run := &models.DagRun{
-		ID:          runID,
-		DAGID:       dagID,
-		Status:      models.RunRunning,
-		ExecDate:    now,
-		TriggerType: "scheduled",
-		CreatedAt:   now,
+	run, err := sched.TriggerDAG("dag", "manual", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	store.CreateDagRun(run)
-
-	// Attempt 1: Failed just now (but marked as up_for_retry by worker)
-	ti := &models.TaskInstance{
-		ID:        runID + "_t1_1",
-		RunID:     runID,
-		TaskID:    "t1",
-		Status:    models.TaskUpForRetry,
-		Attempt:   1,
-		CreatedAt: now,
-		UpdatedAt: now,
+	now := run.CreatedAt
+	for tries := 1; tries <= 3; tries++ {
+		attempts, err := store.GetTaskAttempts(run.ID, "t1")
+		if err != nil || len(attempts) != tries || attempts[tries-1].Status != models.TaskQueued {
+			t.Fatalf("attempt %d = %+v, %v", tries, attempts, err)
+		}
+		id := attempts[tries-1].ID
+		if disposition, err := lifecycle.Claim(id, now); err != nil || disposition != tasklifecycle.Applied {
+			t.Fatalf("claim = %v, %v", disposition, err)
+		}
+		if disposition, err := lifecycle.Complete(tasklifecycle.Completion{AttemptID: id, Retries: 2, CompletedAt: now}); err != nil || disposition != tasklifecycle.Applied {
+			t.Fatalf("complete = %v, %v", disposition, err)
+		}
+		if err := sched.evaluateRunsAt(now); err != nil {
+			t.Fatal(err)
+		}
+		current, err := store.GetTaskAttempts(run.ID, "t1")
+		if err != nil || len(current) != tries {
+			t.Fatalf("attempt before delay = %+v, %v", current, err)
+		}
+		now = now.Add(time.Second)
+		if err := sched.evaluateRunsAt(now); err != nil {
+			t.Fatal(err)
+		}
 	}
-	store.CreateTaskInstance(ti)
-
-	// Evaluate immediately: should wait because delay is 1 seconds
-	sched.evaluateRunCompletions()
-
-	status, _ := store.GetTaskStatus(runID, "t1")
-	if status == models.TaskQueued {
-		t.Fatalf("Task should not be queued immediately, delay hasn't passed")
-	}
-
-	// Run should still be running
-	dbRun, _ := store.GetDagRun(runID)
-	if dbRun.Status != models.RunRunning {
-		t.Fatalf("Expected run to still be running during delay, got %v", dbRun.Status)
-	}
-
-	// Fast forward time by sleeping 1 second
-	time.Sleep(1 * time.Second)
-
-	// Evaluate again
-	sched.evaluateRunCompletions()
-
-	// Should have queued a new attempt
-	status, _ = store.GetTaskStatus(runID, "t1")
-	if status != models.TaskQueued {
-		t.Fatalf("Expected task to be queued for retry after delay, got %v", status)
-	}
-
-	// Simulate Attempt 2 failing (worker marks it as up_for_retry)
-	attempts, _ := store.GetTaskAttempts(runID, "t1")
-	if len(attempts) != 2 {
-		t.Fatalf("Expected 2 attempts, got %d", len(attempts))
-	}
-	store.UpdateTaskInstanceStatus(attempts[1].ID, models.TaskUpForRetry)
-
-	// Evaluate immediately should still not queue 3rd attempt
-	sched.evaluateRunCompletions()
-	attempts, _ = store.GetTaskAttempts(runID, "t1")
-	if len(attempts) != 2 {
-		t.Fatalf("Expected still 2 attempts, got %d", len(attempts))
-	}
-
-	// Sleep 1 second for Attempt 3 delay
-	time.Sleep(1 * time.Second)
-	sched.evaluateRunCompletions()
-
-	// Should have queued a 3rd attempt
-	attempts, _ = store.GetTaskAttempts(runID, "t1")
-	if len(attempts) != 3 {
-		t.Fatalf("Expected 3 attempts after 2nd delay, got %d", len(attempts))
-	}
-
-	// Simulate Attempt 3 failing (exhausted retries, worker marks as failed)
-	store.UpdateTaskInstanceStatus(attempts[2].ID, models.TaskFailed)
-	time.Sleep(1 * time.Second) // wait for it just in case, though retries = 2
-
-	sched.evaluateRunCompletions()
-
-	// Retries exhausted, should fail the run
-	dbRun, _ = store.GetDagRun(runID)
-	if dbRun.Status != models.RunFailed {
-		t.Fatalf("Expected run to fail after retries exhausted, got %v", dbRun.Status)
+	persisted, err := store.GetDagRun(run.ID)
+	if err != nil || persisted.Status != models.RunFailed {
+		t.Fatalf("run after exhausted retries = %+v, %v", persisted, err)
 	}
 }
 
 func TestScheduler_CatchupTrue(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared&mode=memory")
-	defer store.Close()
+	store := openControlStore(t, filepath.Join(t.TempDir(), "scheduler.db"))
 
 	sched := NewScheduler(store)
 
@@ -391,8 +310,7 @@ func TestScheduler_CatchupTrue(t *testing.T) {
 }
 
 func TestScheduler_CatchupFalse(t *testing.T) {
-	store, _ := models.NewStore("file::memory:?cache=shared&mode=memory")
-	defer store.Close()
+	store := openControlStore(t, filepath.Join(t.TempDir(), "scheduler.db"))
 
 	sched := NewScheduler(store)
 
@@ -419,4 +337,18 @@ func TestScheduler_CatchupFalse(t *testing.T) {
 	if len(runs) != 1 {
 		t.Fatalf("Expected exactly 1 run for catchup=false, got %d", len(runs))
 	}
+}
+
+func setSchedulerTaskState(store *models.Store, id string, status models.TaskStatus) error {
+	attempt, err := store.GetTaskInstance(id)
+	if err != nil {
+		return err
+	}
+	applied, err := store.CompareAndSetTaskAttempt(id, attempt.Status, models.TaskAttemptMutation{
+		Status: status, UpdatedAt: time.Now().UTC(),
+	})
+	if err == nil && !applied {
+		return fmt.Errorf("test transition did not change attempt %s", id)
+	}
+	return err
 }

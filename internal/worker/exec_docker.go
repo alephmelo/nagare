@@ -1,16 +1,15 @@
 package worker
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/docker/docker/api/types"
@@ -26,7 +25,7 @@ import (
 type DockerExecutor struct{}
 
 // Run implements Executor for Docker containers.
-func (e *DockerExecutor) Run(ctx context.Context, assignment *TaskAssignment, onLine func(string), onCancel func(cancelFn func())) (RunResult, error) {
+func (e *DockerExecutor) Run(ctx context.Context, assignment *TaskAssignment, onLine func(string), onCancel func(cancelFn func())) (result RunResult, runErr error) {
 	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
 		return RunResult{}, fmt.Errorf("docker: failed to create client: %w", err)
@@ -42,6 +41,22 @@ func (e *DockerExecutor) Run(ctx context.Context, assignment *TaskAssignment, on
 		runCtx, cancel = context.WithCancel(ctx)
 	}
 	defer cancel()
+	defer func() {
+		result.TimedOut = runCtx.Err() == context.DeadlineExceeded
+	}()
+	if onCancel != nil {
+		onCancel(cancel)
+	}
+
+	resources, err := buildResourceConfig(assignment)
+	if err != nil {
+		return RunResult{}, err
+	}
+	switch assignment.NetworkMode {
+	case "", "default", "none":
+	default:
+		return RunResult{}, fmt.Errorf("docker: invalid network mode %q", assignment.NetworkMode)
+	}
 
 	// ---- image pull (if not present) ------------------------------------
 	if err := ensureImage(runCtx, cli, assignment.Image, onLine); err != nil {
@@ -59,9 +74,12 @@ func (e *DockerExecutor) Run(ctx context.Context, assignment *TaskAssignment, on
 	}
 
 	hostCfg := &container.HostConfig{
-		Binds:      assignment.Volumes,
-		AutoRemove: false, // we remove manually to capture output first
-		Resources:  buildResourceConfig(assignment),
+		Binds:          assignment.Volumes,
+		Resources:      resources,
+		CapDrop:        []string{"ALL"},
+		SecurityOpt:    []string{"no-new-privileges"},
+		NetworkMode:    container.NetworkMode(assignment.NetworkMode),
+		ReadonlyRootfs: assignment.ReadOnlyRootFS,
 	}
 
 	// ---- create container -----------------------------------------------
@@ -76,20 +94,9 @@ func (e *DockerExecutor) Run(ctx context.Context, assignment *TaskAssignment, on
 		rmCtx, rmCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer rmCancel()
 		if err := cli.ContainerRemove(rmCtx, containerID, types.ContainerRemoveOptions{Force: true}); err != nil {
-			log.Printf("docker: warning: failed to remove container %s: %v", containerID[:12], err)
+			log.Printf("docker: warning: failed to remove container %.12s: %v", containerID, err)
 		}
 	}()
-
-	// ---- register cancel hook -------------------------------------------
-	if onCancel != nil {
-		onCancel(func() {
-			killCtx, killCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer killCancel()
-			if err := cli.ContainerKill(killCtx, containerID, "SIGKILL"); err != nil {
-				log.Printf("docker: warning: failed to kill container %s: %v", containerID[:12], err)
-			}
-		})
-	}
 
 	// ---- start container ------------------------------------------------
 	startTime := time.Now()
@@ -101,8 +108,11 @@ func (e *DockerExecutor) Run(ctx context.Context, assignment *TaskAssignment, on
 	var peakMemoryBytes uint64
 	var totalCPUDelta uint64
 	var statsWg sync.WaitGroup
-	statsCtx, statsCancel := context.WithCancel(context.Background())
-	defer statsCancel()
+	statsCtx, statsCancel := context.WithCancel(runCtx)
+	defer func() {
+		statsCancel()
+		statsWg.Wait()
+	}()
 
 	statsWg.Add(1)
 	go func() {
@@ -124,21 +134,11 @@ func (e *DockerExecutor) Run(ctx context.Context, assignment *TaskAssignment, on
 				return
 			}
 			// Track peak memory
-			if s.MemoryStats.MaxUsage > 0 {
-				if s.MemoryStats.MaxUsage > atomic.LoadUint64(&peakMemoryBytes) {
-					atomic.StoreUint64(&peakMemoryBytes, s.MemoryStats.MaxUsage)
-				}
-			} else if s.MemoryStats.Usage > 0 {
-				if s.MemoryStats.Usage > atomic.LoadUint64(&peakMemoryBytes) {
-					atomic.StoreUint64(&peakMemoryBytes, s.MemoryStats.Usage)
-				}
-			}
+			peakMemoryBytes = max(peakMemoryBytes, s.MemoryStats.MaxUsage, s.MemoryStats.Usage)
 
 			// Accumulate CPU delta (user+kernel total)
-			cpuDelta := s.CPUStats.CPUUsage.TotalUsage - prevCPU
-			systemDelta := s.CPUStats.SystemUsage - prevSystem
-			if !first && systemDelta > 0 && cpuDelta > 0 {
-				atomic.AddUint64(&totalCPUDelta, cpuDelta)
+			if !first && s.CPUStats.SystemUsage > prevSystem && s.CPUStats.CPUUsage.TotalUsage > prevCPU {
+				totalCPUDelta += s.CPUStats.CPUUsage.TotalUsage - prevCPU
 			}
 			prevCPU = s.CPUStats.CPUUsage.TotalUsage
 			prevSystem = s.CPUStats.SystemUsage
@@ -158,23 +158,14 @@ func (e *DockerExecutor) Run(ctx context.Context, assignment *TaskAssignment, on
 	}
 	defer logReader.Close()
 
-	var buf strings.Builder
+	var output string
+	var outputErr error
 	scanDone := make(chan struct{})
 	go func() {
 		defer close(scanDone)
 		// Docker multiplexes stdout and stderr into a single stream with an
-		// 8-byte header per frame. We strip headers via io.Pipe + demux, but
-		// since we merge them anyway we just read with a header-stripping loop.
-		r := newDockerLogReader(logReader)
-		scanner := bufio.NewScanner(r)
-		scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
-		for scanner.Scan() {
-			line := scanner.Text()
-			buf.WriteString(line + "\n")
-			if onLine != nil {
-				onLine(line)
-			}
-		}
+		// 8-byte header per frame.
+		output, outputErr = readTaskOutput(newDockerLogReader(logReader), onLine)
 	}()
 
 	// ---- wait for exit --------------------------------------------------
@@ -189,6 +180,8 @@ func (e *DockerExecutor) Run(ctx context.Context, assignment *TaskAssignment, on
 			waitErr = fmt.Errorf("%s", status.Error.Message)
 		}
 	case waitErr = <-errCh:
+	case <-runCtx.Done():
+		waitErr = runCtx.Err()
 	}
 
 	durationMs := time.Since(startTime).Milliseconds()
@@ -198,23 +191,28 @@ func (e *DockerExecutor) Run(ctx context.Context, assignment *TaskAssignment, on
 	statsWg.Wait()
 
 	// Wait for log scanning to finish.
-	<-scanDone
-
-	timedOut := runCtx.Err() == context.DeadlineExceeded
-
-	// totalCPUDelta is in nanoseconds (Docker CPU accounting).
-	cpuMs := int64(atomic.LoadUint64(&totalCPUDelta)) / int64(time.Millisecond)
-	if cpuMs < 0 {
-		cpuMs = 0
+	drainTimer := time.NewTimer(outputDrainGracePeriod)
+	select {
+	case <-scanDone:
+		drainTimer.Stop()
+	case <-runCtx.Done():
+		logReader.Close()
+		<-scanDone
+		drainTimer.Stop()
+	case <-drainTimer.C:
+		logReader.Close()
+		<-scanDone
 	}
 
-	result := RunResult{
-		Output:          buf.String(),
-		TimedOut:        timedOut,
+	// totalCPUDelta is in nanoseconds (Docker CPU accounting).
+	cpuMs := int64(totalCPUDelta / uint64(time.Millisecond))
+
+	result = RunResult{
+		Output:          output,
 		DurationMs:      durationMs,
 		CpuUserMs:       cpuMs, // Docker doesn't split user/kernel easily; store in CpuUserMs
 		CpuSystemMs:     0,
-		PeakMemoryBytes: int64(atomic.LoadUint64(&peakMemoryBytes)),
+		PeakMemoryBytes: int64(peakMemoryBytes),
 		ExitCode:        int(exitCode),
 		ExecutorType:    "docker",
 	}
@@ -224,6 +222,9 @@ func (e *DockerExecutor) Run(ctx context.Context, assignment *TaskAssignment, on
 	}
 	if exitCode != 0 {
 		return result, fmt.Errorf("docker: container exited with code %d", exitCode)
+	}
+	if outputErr != nil {
+		return result, fmt.Errorf("docker: read container output: %w", outputErr)
 	}
 	return result, nil
 }
@@ -255,56 +256,78 @@ func ensureImage(ctx context.Context, cli *client.Client, image string, onLine f
 	// Stream pull progress as log lines.
 	decoder := json.NewDecoder(pullReader)
 	for {
-		var event map[string]interface{}
+		var event struct {
+			Status   string `json:"status"`
+			Progress string `json:"progress"`
+			Error    string `json:"error"`
+			Detail   struct {
+				Message string `json:"message"`
+			} `json:"errorDetail"`
+		}
 		if err := decoder.Decode(&event); err == io.EOF {
 			break
 		} else if err != nil {
-			break
+			return fmt.Errorf("docker: read pull progress for %s: %w", image, err)
 		}
-		if status, ok := event["status"].(string); ok && onLine != nil {
-			if progress, ok := event["progress"].(string); ok {
-				onLine(fmt.Sprintf("[nagare] %s %s", status, progress))
-			} else {
-				onLine(fmt.Sprintf("[nagare] %s", status))
-			}
+		if message := event.Detail.Message; message != "" {
+			return fmt.Errorf("docker: pull %s: %s", image, message)
+		}
+		if event.Error != "" {
+			return fmt.Errorf("docker: pull %s: %s", image, event.Error)
+		}
+		if event.Status != "" && onLine != nil {
+			onLine("[nagare] " + strings.TrimSpace(event.Status+" "+event.Progress))
 		}
 	}
 	return nil
 }
 
 // buildResourceConfig converts ResourcesDef into a Docker container.Resources.
-func buildResourceConfig(assignment *TaskAssignment) container.Resources {
+func buildResourceConfig(assignment *TaskAssignment) (container.Resources, error) {
+	pidsLimit := int64(256)
+	cfg := container.Resources{PidsLimit: &pidsLimit}
 	if assignment.Resources == nil {
-		return container.Resources{}
+		return cfg, nil
 	}
 	r := assignment.Resources
-	cfg := container.Resources{}
+	if r.PidsLimit < 0 {
+		return cfg, fmt.Errorf("docker: invalid PID limit %d", r.PidsLimit)
+	}
+	if r.PidsLimit > 0 {
+		pidsLimit = int64(r.PidsLimit)
+	}
 
 	if r.CPUs != "" {
-		if v, err := strconv.ParseFloat(r.CPUs, 64); err == nil {
-			cfg.NanoCPUs = int64(v * 1e9)
+		cpus, err := strconv.ParseFloat(r.CPUs, 64)
+		if err != nil || math.IsNaN(cpus) || cpus <= 0 || cpus >= math.MaxInt64/1e9 {
+			return cfg, fmt.Errorf("docker: invalid CPU limit %q", r.CPUs)
 		}
+		cfg.NanoCPUs = int64(cpus * 1e9)
 	}
 
 	if r.Memory != "" {
-		if bytes, err := parseMemory(r.Memory); err == nil {
-			cfg.Memory = bytes
+		bytes, err := parseMemory(r.Memory)
+		if err != nil {
+			return cfg, err
 		}
+		cfg.Memory = bytes
 	}
 
 	if r.GPUs != "" {
-		cfg.DeviceRequests = []container.DeviceRequest{
-			{
+		count, err := gpuCount(r.GPUs)
+		if err != nil {
+			return cfg, err
+		}
+		if count != 0 {
+			cfg.DeviceRequests = []container.DeviceRequest{{
 				Driver:       "nvidia",
-				Count:        gpuCount(r.GPUs),
-				DeviceIDs:    nil,
+				Count:        count,
 				Capabilities: [][]string{{"gpu"}},
-				Options:      map[string]string{},
-			},
+			}}
 		}
 	}
 
-	return cfg
+	return cfg, nil
 }
 
 // parseMemory converts a memory string (e.g. "512m", "2g") to bytes.
@@ -316,27 +339,28 @@ func parseMemory(s string) (int64, error) {
 	lower := strings.ToLower(s)
 	suffixes := map[byte]int64{'b': 1, 'k': 1024, 'm': 1024 * 1024, 'g': 1024 * 1024 * 1024}
 	last := lower[len(lower)-1]
-	if mult, ok := suffixes[last]; ok {
-		num, err := strconv.ParseInt(lower[:len(lower)-1], 10, 64)
-		if err != nil {
-			return 0, err
-		}
-		return num * mult, nil
+	mult := int64(1)
+	if factor, ok := suffixes[last]; ok {
+		mult = factor
+		lower = lower[:len(lower)-1]
 	}
-	// No suffix — treat as bytes.
-	return strconv.ParseInt(lower, 10, 64)
+	num, err := strconv.ParseInt(lower, 10, 64)
+	if err != nil || num < 0 || num > math.MaxInt64/mult {
+		return 0, fmt.Errorf("docker: invalid memory limit %q", s)
+	}
+	return num * mult, nil
 }
 
 // gpuCount returns -1 (all) for "all", or the parsed integer count.
-func gpuCount(s string) int {
+func gpuCount(s string) (int, error) {
 	if s == "all" {
-		return -1
+		return -1, nil
 	}
 	v, err := strconv.Atoi(s)
-	if err != nil || v <= 0 {
-		return -1
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("docker: invalid GPU count %q", s)
 	}
-	return v
+	return v, nil
 }
 
 // dockerLogReader strips the 8-byte Docker multiplexed stream header from each

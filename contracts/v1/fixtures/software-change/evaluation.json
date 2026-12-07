@@ -17,8 +17,8 @@
       "verdict": "passed",
       "evidence": [
         {
-          "id": "software-change-patch",
-          "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          "id": "software-change-test-report",
+          "digest": "sha256:dd510558cd15f38081de5a19d4ad2b62800af3c475a175097def640f9fff0d2c"
         }
       ]
     },

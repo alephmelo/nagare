@@ -3,11 +3,16 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,7 +22,7 @@ import (
 // RemoteWorkerConfig holds all configuration for a worker node.
 type RemoteWorkerConfig struct {
 	MasterAddr          string        // e.g. "http://192.168.1.10:8080"
-	WorkerID            string        // Unique ID (UUID) generated at startup
+	WorkerID            string        // Generated on startup when empty
 	Pools               []string      // Pool names this worker serves
 	Hostname            string        // OS hostname (filled automatically if empty)
 	MaxTasks            int           // Concurrent task slots
@@ -27,20 +32,22 @@ type RemoteWorkerConfig struct {
 	CancelCheckInterval time.Duration // How often running tasks check for cancel
 }
 
-// RemoteWorker is the worker-side agent. It registers with, polls, and reports
-// results back to a Nagare master node over HTTP.
+// RemoteWorker registers, polls, and reports task results over HTTP.
 type RemoteWorker struct {
-	cfg         RemoteWorkerConfig
-	httpClient  *http.Client
-	activeMu    sync.RWMutex
-	activeTasks map[string]context.CancelFunc // taskInstanceID → cancel func
+	cfg        RemoteWorkerConfig
+	httpClient *http.Client
+	slots      chan struct{}
+	pollWake   chan struct{}
 }
 
-// NewRemoteWorker creates a RemoteWorker. Call Register() before Run() or PollOnce().
 func NewRemoteWorker(cfg RemoteWorkerConfig) *RemoteWorker {
 	if cfg.Hostname == "" {
 		cfg.Hostname, _ = os.Hostname()
 	}
+	if cfg.WorkerID == "" {
+		cfg.WorkerID = strings.ToLower(rand.Text())
+	}
+	cfg.MasterAddr = strings.TrimRight(cfg.MasterAddr, "/")
 	if cfg.MaxTasks <= 0 {
 		cfg.MaxTasks = 4
 	}
@@ -55,25 +62,30 @@ func NewRemoteWorker(cfg RemoteWorkerConfig) *RemoteWorker {
 	}
 
 	return &RemoteWorker{
-		cfg:         cfg,
-		httpClient:  &http.Client{Timeout: 30 * time.Second},
-		activeTasks: make(map[string]context.CancelFunc),
+		cfg:        cfg,
+		httpClient: &http.Client{Timeout: 30 * time.Second},
+		slots:      make(chan struct{}, cfg.MaxTasks),
+		pollWake:   make(chan struct{}, 1),
 	}
 }
 
-// Register sends a WorkerRegistration to the master. Must be called before Run.
 func (rw *RemoteWorker) Register() error {
+	return rw.RegisterContext(context.Background())
+}
+
+// RegisterContext sends a WorkerRegistration to the master.
+func (rw *RemoteWorker) RegisterContext(ctx context.Context) error {
 	reg := WorkerRegistration{
 		WorkerID: rw.cfg.WorkerID,
 		Pools:    rw.cfg.Pools,
 		Hostname: rw.cfg.Hostname,
 		MaxTasks: rw.cfg.MaxTasks,
 	}
-	resp, err := rw.post("/api/workers/register", reg)
+	resp, err := rw.post(ctx, "/api/workers/register", reg)
 	if err != nil {
 		return fmt.Errorf("register: %w", err)
 	}
-	resp.Body.Close()
+	closeResponse(resp)
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("register: master returned %d", resp.StatusCode)
 	}
@@ -81,51 +93,95 @@ func (rw *RemoteWorker) Register() error {
 	return nil
 }
 
-// Run starts the heartbeat loop and the poll loop. It blocks until ctx is cancelled.
+// Run polls the master and waits for active tasks to stop on cancellation.
 func (rw *RemoteWorker) Run(ctx context.Context) {
-	go rw.heartbeatLoop(ctx)
-	rw.pollLoop(ctx)
+	var work sync.WaitGroup
+	work.Add(1)
+	go func() {
+		defer work.Done()
+		rw.heartbeatLoop(ctx)
+	}()
+	rw.pollLoop(ctx, &work)
+	work.Wait()
 }
 
-// PollOnce polls the master once and, if a task is returned, executes it
-// asynchronously. Returns nil even when there is no work (204 response).
+// PollOnce polls the master once and asynchronously executes any assignment.
 func (rw *RemoteWorker) PollOnce() error {
-	req := PollRequest{WorkerID: rw.cfg.WorkerID, Pools: rw.cfg.Pools}
-	resp, err := rw.post("/api/workers/poll", req)
-	if err != nil {
-		return fmt.Errorf("poll: %w", err)
-	}
-	defer resp.Body.Close()
+	_, err := rw.pollOnce(context.Background(), nil)
+	return err
+}
 
-	if resp.StatusCode == http.StatusNoContent {
-		return nil // no work
+func (rw *RemoteWorker) pollOnce(ctx context.Context, work *sync.WaitGroup) (bool, error) {
+	select {
+	case rw.slots <- struct{}{}:
+	default:
+		return false, nil
 	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("poll: unexpected status %d", resp.StatusCode)
+	assigned := false
+	defer func() {
+		if !assigned {
+			<-rw.slots
+		}
+	}()
+
+	req := PollRequest{WorkerID: rw.cfg.WorkerID, Pools: rw.cfg.Pools}
+	resp, err := rw.post(ctx, "/api/workers/poll", req)
+	if err != nil {
+		return false, fmt.Errorf("poll: %w", err)
+	}
+	defer closeResponse(resp)
+	switch resp.StatusCode {
+	case http.StatusNoContent:
+		return false, nil
+	case http.StatusNotFound, http.StatusGone:
+		return false, rw.RegisterContext(ctx)
+	case http.StatusOK:
+	default:
+		return false, fmt.Errorf("poll: unexpected status %d", resp.StatusCode)
 	}
 
 	var assignment TaskAssignmentDTO
 	if err := json.NewDecoder(resp.Body).Decode(&assignment); err != nil {
-		return fmt.Errorf("poll: decode assignment: %w", err)
+		return false, fmt.Errorf("poll: decode assignment: %w", err)
 	}
-
-	go rw.executeAssignment(context.Background(), assignment)
-	return nil
+	if work != nil {
+		work.Add(1)
+	}
+	assigned = true
+	go func() {
+		if work != nil {
+			defer work.Done()
+		}
+		defer func() {
+			<-rw.slots
+			select {
+			case rw.pollWake <- struct{}{}:
+			default:
+			}
+		}()
+		rw.executeAssignment(ctx, assignment)
+	}()
+	return true, nil
 }
 
-// ----- internal --------------------------------------------------------------
-
-func (rw *RemoteWorker) pollLoop(ctx context.Context) {
+func (rw *RemoteWorker) pollLoop(ctx context.Context, work *sync.WaitGroup) {
 	ticker := time.NewTicker(rw.cfg.PollInterval)
 	defer ticker.Stop()
-	for {
+	for ctx.Err() == nil {
+		for ctx.Err() == nil {
+			assigned, err := rw.pollOnce(ctx, work)
+			if err != nil && ctx.Err() == nil {
+				log.Printf("RemoteWorker %s: poll error: %v", rw.cfg.WorkerID, err)
+			}
+			if !assigned {
+				break
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := rw.PollOnce(); err != nil {
-				log.Printf("RemoteWorker %s: poll error: %v", rw.cfg.WorkerID, err)
-			}
+		case <-rw.pollWake:
 		}
 	}
 }
@@ -138,62 +194,63 @@ func (rw *RemoteWorker) heartbeatLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			reg := WorkerRegistration{WorkerID: rw.cfg.WorkerID}
-			resp, err := rw.post("/api/workers/heartbeat", reg)
-			if err != nil {
+			if err := rw.heartbeat(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("RemoteWorker %s: heartbeat error: %v", rw.cfg.WorkerID, err)
-				continue
 			}
-			resp.Body.Close()
 		}
 	}
 }
 
-// executeAssignment runs a TaskAssignmentDTO locally and reports the result.
-func (rw *RemoteWorker) executeAssignment(ctx context.Context, a TaskAssignmentDTO) {
-	log.Printf("RemoteWorker %s: executing task %s", rw.cfg.WorkerID, a.TaskInstanceID)
+func (rw *RemoteWorker) heartbeat(ctx context.Context) error {
+	resp, err := rw.post(ctx, "/api/workers/heartbeat", WorkerRegistration{WorkerID: rw.cfg.WorkerID})
+	if err != nil {
+		return err
+	}
+	closeResponse(resp)
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusNotFound, http.StatusGone:
+		return rw.RegisterContext(ctx)
+	default:
+		return fmt.Errorf("master returned %d", resp.StatusCode)
+	}
+}
+
+func (rw *RemoteWorker) executeAssignment(ctx context.Context, assignment TaskAssignmentDTO) {
+	id := assignment.TaskInstanceID
+	log.Printf("RemoteWorker %s: executing task %s", rw.cfg.WorkerID, id)
 
 	taskCtx, cancel := context.WithCancel(ctx)
-	rw.activeMu.Lock()
-	rw.activeTasks[a.TaskInstanceID] = cancel
-	rw.activeMu.Unlock()
-
-	defer func() {
-		cancel()
-		rw.activeMu.Lock()
-		delete(rw.activeTasks, a.TaskInstanceID)
-		rw.activeMu.Unlock()
+	defer cancel()
+	cancelCheckDone := make(chan struct{})
+	go func() {
+		defer close(cancelCheckDone)
+		rw.cancelCheckLoop(taskCtx, cancel, id)
 	}()
 
-	// Start a cancel-check goroutine that polls the master for external cancellation.
-	go rw.cancelCheckLoop(taskCtx, cancel, a.TaskInstanceID)
-
-	// Log buffer: collect lines and flush to master periodically.
-	var logBuf []string
-	var logMu sync.Mutex
-
-	flushLogs := func() {
-		logMu.Lock()
-		if len(logBuf) == 0 {
-			logMu.Unlock()
+	logs := remoteLogBuffer{}
+	flushLogs := func(ctx context.Context) {
+		lines := logs.take()
+		if len(lines) == 0 {
 			return
 		}
-		batch := make([]string, len(logBuf))
-		copy(batch, logBuf)
-		logBuf = logBuf[:0]
-		logMu.Unlock()
-
-		payload := LogBatch{TaskInstanceID: a.TaskInstanceID, Lines: batch}
-		resp, err := rw.post("/api/workers/log", payload)
+		flushCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		payload := LogBatch{TaskInstanceID: id, WorkerID: rw.cfg.WorkerID, Lines: lines}
+		resp, err := rw.post(flushCtx, "/api/workers/log", payload)
 		if err != nil {
-			log.Printf("RemoteWorker %s: log flush error: %v", rw.cfg.WorkerID, err)
+			if ctx.Err() == nil {
+				log.Printf("RemoteWorker %s: log flush error: %v", rw.cfg.WorkerID, err)
+			}
 			return
 		}
-		resp.Body.Close()
+		closeResponse(resp)
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusConflict {
+			log.Printf("RemoteWorker %s: log flush returned HTTP %d", rw.cfg.WorkerID, resp.StatusCode)
+		}
 	}
 
-	// Log flusher: periodically send buffered lines to master while the task runs.
-	logFlushStop := make(chan struct{})
 	logDone := make(chan struct{})
 	go func() {
 		defer close(logDone)
@@ -202,64 +259,49 @@ func (rw *RemoteWorker) executeAssignment(ctx context.Context, a TaskAssignmentD
 		for {
 			select {
 			case <-ticker.C:
-				flushLogs()
-			case <-logFlushStop:
+				flushLogs(taskCtx)
+			case <-taskCtx.Done():
 				return
 			}
 		}
 	}()
 
-	// Convert the DTO to a TaskAssignment so we can use the executor abstraction.
-	taskAssignment := &worker.TaskAssignment{
-		TaskInstanceID: a.TaskInstanceID,
-		RunID:          a.RunID,
-		Command:        a.Command,
-		Env:            a.Env,
-		TimeoutSecs:    a.TimeoutSecs,
-		Retries:        a.Retries,
-		Attempt:        a.Attempt,
-		Image:          a.Image,
-		Workdir:        a.Workdir,
-		Volumes:        a.Volumes,
-		Resources:      a.Resources,
+	var result worker.RunResult
+	var runErr error
+	if assignment.Command == "" {
+		runErr = errors.New("no command configured for task")
+	} else {
+		result, runErr = worker.NewExecutor(&assignment).Run(taskCtx, &assignment, logs.append, nil)
+		if runErr == nil {
+			runErr = taskCtx.Err()
+		}
 	}
 
-	exec := worker.NewExecutor(taskAssignment)
-
-	result, runErr := exec.Run(
-		taskCtx,
-		taskAssignment,
-		func(line string) {
-			logMu.Lock()
-			logBuf = append(logBuf, line)
-			logMu.Unlock()
-		},
-		nil, // cancel registration not needed; context cancel stops execution
-	)
-
-	close(logFlushStop)
+	cancel()
+	<-cancelCheckDone
 	<-logDone
-	flushLogs() // final flush
 
-	// Determine reported status.
-	reportStatus := "success"
+	// Flush final logs after execution, including a task stopped at shutdown.
+	finalCtx, cancelFinal := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancelFinal()
+	flushLogs(finalCtx)
+
+	status := "success"
 	if runErr != nil {
-		// Check if it was an external cancel.
-		inst, checkErr := rw.getCancelStatus(a.TaskInstanceID)
-		if checkErr == nil && inst {
-			reportStatus = "cancelled"
-		} else {
-			// Covers both timeout and general failure; TimedOut flag in TaskResult
-			// communicates the distinction to the master.
-			reportStatus = "failed"
+		status = "failed"
+		checkCtx, cancelCheck := context.WithTimeout(finalCtx, time.Second)
+		cancelled, err := rw.getCancelStatus(checkCtx, id)
+		cancelCheck()
+		if err == nil && cancelled {
+			status = "cancelled"
 		}
 	}
 
 	taskResult := TaskResult{
-		TaskInstanceID:  a.TaskInstanceID,
+		TaskInstanceID:  id,
 		WorkerID:        rw.cfg.WorkerID,
-		Status:          reportStatus,
-		Output:          result.Output,
+		Status:          status,
+		Output:          worker.FormatExecutionOutput(result, runErr, assignment.TimeoutSecs),
 		TimedOut:        result.TimedOut,
 		DurationMs:      result.DurationMs,
 		CpuUserMs:       result.CpuUserMs,
@@ -268,29 +310,89 @@ func (rw *RemoteWorker) executeAssignment(ctx context.Context, a TaskAssignmentD
 		ExitCode:        result.ExitCode,
 		ExecutorType:    result.ExecutorType,
 	}
-
-	// Post the result to the master.  Retry a few times on transient errors
-	// (e.g. SQLITE_BUSY causing a 500) so the task is never silently lost.
-	const maxResultRetries = 5
-	for attempt := 1; attempt <= maxResultRetries; attempt++ {
-		resp, err := rw.post("/api/workers/result", taskResult)
-		if err != nil {
-			log.Printf("RemoteWorker %s: result post error (attempt %d/%d): %v", rw.cfg.WorkerID, attempt, maxResultRetries, err)
-			time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
-			continue
-		}
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			break
-		}
-		log.Printf("RemoteWorker %s: result post returned HTTP %d (attempt %d/%d), retrying", rw.cfg.WorkerID, resp.StatusCode, attempt, maxResultRetries)
-		time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+	err := rw.reportResult(ctx, taskResult)
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		shutdownCtx, cancelReport := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		err = rw.reportResult(shutdownCtx, taskResult)
+		cancelReport()
 	}
-	log.Printf("RemoteWorker %s: task %s completed with status %s", rw.cfg.WorkerID, a.TaskInstanceID, reportStatus)
+	if err != nil {
+		log.Printf("RemoteWorker %s: report task %s: %v", rw.cfg.WorkerID, id, err)
+		return
+	}
+	log.Printf("RemoteWorker %s: task %s completed with status %s", rw.cfg.WorkerID, id, status)
 }
 
-// cancelCheckLoop polls the master periodically to detect external task cancellation.
-func (rw *RemoteWorker) cancelCheckLoop(ctx context.Context, cancel context.CancelFunc, taskInstanceID string) {
+// remoteLogBuffer bounds lines awaiting a live flush. Attempt output is
+// retained independently by the executor for the final result.
+type remoteLogBuffer struct {
+	mu      sync.Mutex
+	lines   []string
+	size    int
+	dropped bool
+}
+
+func (b *remoteLogBuffer) append(line string) {
+	const maxBatchBytes = 128 << 10
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(line) + 4
+	if b.size+n <= maxBatchBytes {
+		b.lines = append(b.lines, line)
+		b.size += n
+	} else {
+		b.dropped = true
+	}
+}
+
+func (b *remoteLogBuffer) take() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	lines := b.lines
+	if b.dropped {
+		lines = append(lines, "[nagare] some live output was omitted")
+	}
+	b.lines = nil
+	b.size = 0
+	b.dropped = false
+	return lines
+}
+
+func (rw *RemoteWorker) reportResult(ctx context.Context, result TaskResult) error {
+	// Keep the slot occupied while the master still owns this assignment.
+	// A temporary transport or storage failure must not discard the result.
+	delay := 200 * time.Millisecond
+	var lastErr error
+	for ctx.Err() == nil {
+		postCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		resp, err := rw.post(postCtx, "/api/workers/result", result)
+		if err == nil {
+			closeResponse(resp)
+		}
+		cancel()
+		if err == nil {
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+			err = fmt.Errorf("master returned HTTP %d", resp.StatusCode)
+			if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusRequestTimeout {
+				return err
+			}
+		}
+		lastErr = err
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(lastErr, ctx.Err())
+		case <-timer.C:
+		}
+		delay = min(5*time.Second, delay+200*time.Millisecond)
+	}
+	return errors.Join(lastErr, ctx.Err())
+}
+
+func (rw *RemoteWorker) cancelCheckLoop(ctx context.Context, cancel context.CancelFunc, id string) {
 	ticker := time.NewTicker(rw.cfg.CancelCheckInterval)
 	defer ticker.Stop()
 	for {
@@ -298,12 +400,9 @@ func (rw *RemoteWorker) cancelCheckLoop(ctx context.Context, cancel context.Canc
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			cancelled, err := rw.getCancelStatus(taskInstanceID)
-			if err != nil {
-				continue
-			}
-			if cancelled {
-				log.Printf("RemoteWorker %s: task %s cancelled by master", rw.cfg.WorkerID, taskInstanceID)
+			cancelled, err := rw.getCancelStatus(ctx, id)
+			if err == nil && cancelled {
+				log.Printf("RemoteWorker %s: task %s cancelled by master", rw.cfg.WorkerID, id)
 				cancel()
 				return
 			}
@@ -311,21 +410,19 @@ func (rw *RemoteWorker) cancelCheckLoop(ctx context.Context, cancel context.Canc
 	}
 }
 
-// getCancelStatus calls GET /api/workers/tasks/{id}/cancel and returns whether it's cancelled.
-func (rw *RemoteWorker) getCancelStatus(taskInstanceID string) (bool, error) {
-	url := rw.cfg.MasterAddr + "/api/workers/tasks/" + taskInstanceID + "/cancel"
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+func (rw *RemoteWorker) getCancelStatus(ctx context.Context, taskInstanceID string) (bool, error) {
+	path := "/api/workers/tasks/" + url.PathEscape(taskInstanceID) + "/cancel"
+	resp, err := rw.request(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return false, err
 	}
-	if rw.cfg.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+rw.cfg.Token)
+	defer closeResponse(resp)
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+		return true, nil
 	}
-	resp, err := rw.httpClient.Do(req)
-	if err != nil {
-		return false, err
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("cancel check: master returned %d", resp.StatusCode)
 	}
-	defer resp.Body.Close()
 	var check CancelCheck
 	if err := json.NewDecoder(resp.Body).Decode(&check); err != nil {
 		return false, err
@@ -333,19 +430,29 @@ func (rw *RemoteWorker) getCancelStatus(taskInstanceID string) (bool, error) {
 	return check.Cancel, nil
 }
 
-// post is a convenience helper that JSON-encodes body and POSTs to the master.
-func (rw *RemoteWorker) post(path string, body interface{}) (*http.Response, error) {
+func (rw *RemoteWorker) post(ctx context.Context, path string, body any) (*http.Response, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest(http.MethodPost, rw.cfg.MasterAddr+path, bytes.NewReader(b))
+	return rw.request(ctx, http.MethodPost, path, bytes.NewReader(b))
+}
+
+func (rw *RemoteWorker) request(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, rw.cfg.MasterAddr+path, body)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if rw.cfg.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+rw.cfg.Token)
 	}
 	return rw.httpClient.Do(req)
+}
+
+func closeResponse(resp *http.Response) {
+	_, _ = io.CopyN(io.Discard, resp.Body, 4<<10)
+	_ = resp.Body.Close()
 }

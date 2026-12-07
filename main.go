@@ -6,11 +6,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io/fs"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,10 +27,20 @@ import (
 	"github.com/alephmelo/nagare/internal/worker"
 )
 
-// frontendEmbedFS is declared in frontend_embed.go (normal builds) or
-// frontend_stub.go (nofrontend tag — worker-only Docker image builds).
+var (
+	version = "dev"
+	commit  = ""
+	date    = ""
+)
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "packs" {
+		if status := cli.RunPacks(os.Args[2:], version, os.Stdout, os.Stderr); status != 0 {
+			os.Exit(status)
+		}
+		return
+	}
+
 	// Dispatch CLI subcommands (e.g. "nagare dags", "nagare trigger ...") before
 	// falling through to the server flag parsing. This keeps the existing
 	// --worker / default-master interface completely untouched.
@@ -47,33 +58,56 @@ func main() {
 	masterAddr := flag.String("master-addr", "", "Public address of this master, passed to cloud workers via --join (e.g. http://1.2.3.4:8080). Defaults to http://localhost<port>.")
 	dbPath := flag.String("db", "nagare.db", "SQLite database path")
 	dagsDir := flag.String("dags", "dags", "Directory containing DAG definitions")
+	configPath := flag.String("config", "nagare.yaml", "Server configuration path")
+	showVersion := flag.Bool("version", false, "Print the Nagare version")
 	apiKey := flag.String("api-key", "", "API key to protect all /api/* routes (overrides nagare.yaml and NAGARE_API_KEY env var)")
 	flag.Parse()
 
-	if *workerMode {
-		runWorker(*joinAddr, *poolsFlag, *token)
+	if *showVersion {
+		fmt.Printf("nagare %s", version)
+		if commit != "" {
+			fmt.Printf(" (%s, %s)", commit, date)
+		}
+		fmt.Println()
 		return
 	}
 
-	if err := runMaster(*port, *masterAddr, *dbPath, *dagsDir, *token, *apiKey); err != nil {
+	if *workerMode {
+		if err := runWorker(*joinAddr, *poolsFlag, workerToken(*token)); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	err := runMaster(ctx, *port, *masterAddr, *dbPath, *dagsDir, *configPath, workerToken(*token), *apiKey)
+	stop()
+	if err != nil {
 		log.Fatalf("Master stopped with error: %v", err)
 	}
 }
 
+func workerToken(flagValue string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	return os.Getenv("NAGARE_WORKER_TOKEN")
+}
+
 // runMaster starts the full Nagare master node: scheduler + local worker pool +
 // optional cluster coordinator for remote workers + HTTP API.
-func runMaster(addr, masterAddr, dbPath, dagsDir, token, apiKeyFlag string) error {
+func runMaster(ctx context.Context, addr, masterAddr, dbPath, dagsDir, configPath, token, apiKeyFlag string) error {
 	log.Println("Booting up Nagare: Lean Airflow in Go")
 
 	// Ensure dags directory exists.
 	if err := os.MkdirAll(dagsDir, 0750); err != nil {
-		log.Fatalf("Failed to create dags directory: %v", err)
+		return fmt.Errorf("create DAG directory: %w", err)
 	}
 
 	// 0. Load configuration.
-	cfg, err := config.LoadConfig("nagare.yaml")
+	cfg, err := config.LoadConfig(configPath)
 	if err != nil {
-		log.Fatalf("Failed to load configuration: %v", err)
+		return fmt.Errorf("load configuration: %w", err)
 	}
 	log.Printf("Loaded configuration with %d worker pools", len(cfg.WorkerPools))
 
@@ -87,34 +121,52 @@ func runMaster(addr, masterAddr, dbPath, dagsDir, token, apiKeyFlag string) erro
 	}
 
 	// 1. Initialize SQLite database.
-	store, err := models.NewStore(fmt.Sprintf("file:%s?cache=shared", dbPath))
+	store, err := models.NewStore(dbPath)
 	if err != nil {
-		log.Fatalf("Failed to initialize database: %v", err)
+		return fmt.Errorf("initialize database: %w", err)
 	}
 	defer store.Close()
 
 	// 2. Initialize scheduler and load DAGs.
 	lifecycle := tasklifecycle.New(store)
 	sched := scheduler.NewSchedulerWithLifecycle(store, lifecycle)
+	wake := make(chan struct{}, 1)
+	notify := func() {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+	lifecycle.SetProgressNotifier(notify)
+	sched.SetProgressNotifier(notify)
+	sched.SetMaxMapItems(cfg.MaxMapItems)
 	if err := sched.LoadDAGs(dagsDir); err != nil {
-		store.Close()                              //nolint:errcheck // error on close after fatal is non-actionable
-		log.Fatalf("Failed to load DAGs: %v", err) //nolint:gocritic // store.Close() called explicitly above
+		return fmt.Errorf("load DAGs: %w", err)
 	}
 
-	getDAG := func(id string) (*models.DAGDef, bool) {
-		d, ok := sched.GetDAGs()[id]
-		return d, ok
-	}
+	getDAG := sched.GetDAG
 
 	// 3. Initialize log broker and local worker pool.
 	broker := logbroker.NewBroker()
 	sched.SetBroker(broker)
 	pool := worker.NewPoolWithLifecycle(store, lifecycle, getDAG, sched.TriggerDAG, cfg.WorkerPools, broker)
+	pool.EnableRemotePools()
+	pool.SetLocalEnvAllowlist(cfg.LocalTaskEnv)
+	pool.SetDispatchNotifier(notify)
+	pool.SetGuardedTrigger(sched.TriggerDAGForAttempt)
+	sched.SetTaskStopper(pool)
 
 	// 4. Initialize cluster coordinator (always-on; only used when remote
 	//    workers connect — zero overhead when no workers register).
 	coord := cluster.NewCoordinatorWithLifecycle(store, lifecycle, getDAG, 60*time.Second, token)
 	coord.SetBroker(broker)
+
+	if resolvedAPIKey != "" {
+		coord.RequireWorkerToken()
+		if cfg.Autoscaler.Enabled && token == "" {
+			return errors.New("autoscaling with dashboard authentication requires a worker token")
+		}
+	}
 
 	// 5. Initialize autoscaler when enabled.
 	//    The coordinator implements StatsSource; a storeAdapter translates
@@ -123,7 +175,7 @@ func runMaster(addr, masterAddr, dbPath, dagsDir, token, apiKeyFlag string) erro
 	if cfg.Autoscaler.Enabled {
 		provider, err := autoscaler.NewProvider(cfg.Autoscaler)
 		if err != nil {
-			log.Fatalf("Autoscaler: failed to initialize provider %q: %v", cfg.Autoscaler.Provider, err)
+			return fmt.Errorf("initialize autoscaler provider %q: %w", cfg.Autoscaler.Provider, err)
 		}
 		storeAdapt := autoscaler.NewStoreAdapter(store)
 		as = autoscaler.New(cfg.Autoscaler, provider, coord, storeAdapt, sched.GetDAGs)
@@ -138,10 +190,8 @@ func runMaster(addr, masterAddr, dbPath, dagsDir, token, apiKeyFlag string) erro
 	apiServer := api.NewServer(store, sched, pool, broker, cfg.CORS.AllowedOrigins, resolvedAPIKey)
 	apiServer.WithCoordinator(coord)
 	apiServer.WithAutoscaler(as)
-	apiServer.WithDAGsDir(dagsDir)
 
-	// Context for graceful shutdown.
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	// 7. Recover persisted orchestration before workers can claim queued work.
@@ -163,22 +213,17 @@ func runMaster(addr, masterAddr, dbPath, dagsDir, token, apiKeyFlag string) erro
 	// using the AWS provider.
 	effectiveMasterAddr := masterAddr
 	if effectiveMasterAddr == "" {
-		effectiveMasterAddr = fmt.Sprintf("http://localhost%s", addr)
+		effectiveMasterAddr = defaultMasterURL(addr)
 	}
-	go as.Run(ctx, 30*time.Second, effectiveMasterAddr, token)
-
+	var services sync.WaitGroup
+	services.Add(2)
 	go func() {
-		fSys, err := fs.Sub(frontendEmbedFS, "web/out")
-		if err != nil {
-			log.Fatalf("Failed to initialize frontend FS: %v", err)
-		}
-		if err := apiServer.Start(addr, fSys); err != nil {
-			log.Fatalf("API Server failed: %v", err)
-		}
+		defer services.Done()
+		as.Run(ctx, 30*time.Second, effectiveMasterAddr, token)
 	}()
 
-	// 9. Periodic stale-worker expiry.
 	go func() {
+		defer services.Done()
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
 		for {
@@ -186,31 +231,56 @@ func runMaster(addr, masterAddr, dbPath, dagsDir, token, apiKeyFlag string) erro
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				coord.ExpireStaleWorkers()
+				coord.ExpireStaleWorkersContext(ctx)
 			}
 		}
 	}()
 
-	// OS signal handling.
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- apiServer.Start(ctx, addr, frontendFS()) }()
 
+	notify() // Recover queued work promptly, including work saved before shutdown.
+	serverErr := runSchedulingLoop(ctx, sched, pool, dagsDir, wake, serverDone)
+	cancel()
+	poolErr := pool.Stop()
+	services.Wait()
+	if !serverErr.serverStopped {
+		serverErr.err = <-serverDone
+	}
+	return errors.Join(serverErr.err, poolErr)
+}
+
+func defaultMasterURL(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "http://" + addr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "localhost"
+	}
+	return "http://" + net.JoinHostPort(host, port)
+}
+
+type schedulingResult struct {
+	err           error
+	serverStopped bool
+}
+
+func runSchedulingLoop(ctx context.Context, sched *scheduler.Scheduler, pool *worker.Pool, dagsDir string, wake <-chan struct{}, serverDone <-chan error) schedulingResult {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
 	log.Println("Nagare is running. Press Ctrl+C to exit.")
-
 	for {
 		select {
-		case <-sigChan:
-			log.Println("Received shutdown signal, terminating workers...")
-			cancel()
-			if err := pool.Stop(); err != nil {
-				return fmt.Errorf("stop local worker pool: %w", err)
+		case <-ctx.Done():
+			return schedulingResult{}
+		case err := <-serverDone:
+			return schedulingResult{err: err, serverStopped: true}
+		case <-wake:
+			if err := sched.Progress(); err != nil {
+				log.Printf("Scheduler progression error: %v", err)
 			}
-			log.Println("Nagare shut down successfully")
-			return nil
-
 		case <-ticker.C:
 			if err := sched.LoadDAGs(dagsDir); err != nil {
 				log.Printf("Scheduler DAG reload error: %v", err)
@@ -218,9 +288,9 @@ func runMaster(addr, masterAddr, dbPath, dagsDir, token, apiKeyFlag string) erro
 			if err := sched.Tick(); err != nil {
 				log.Printf("Scheduler tick error: %v", err)
 			}
-			if err := pool.Dispatch(); err != nil {
-				log.Printf("Worker dispatch error: %v", err)
-			}
+		}
+		if err := pool.Dispatch(); err != nil {
+			log.Printf("Worker dispatch error: %v", err)
 		}
 	}
 }
@@ -244,7 +314,7 @@ func recoverStartupState(
 				fmt.Errorf("load run for stale attempt %s: %w", attempt.ID, runErr))
 			continue
 		}
-		dag := sched.GetDAGs()[run.DAGID]
+		dag, _ := sched.GetDAG(run.DAGID)
 		var taskDef *models.TaskDef
 		if dag != nil {
 			taskDef = dag.FindTaskForInstance(attempt.TaskID)
@@ -289,9 +359,9 @@ func recoverStartupState(
 }
 
 // runWorker starts a worker-only node that registers with and polls a master.
-func runWorker(masterAddr, poolsFlag, token string) {
+func runWorker(masterAddr, poolsFlag, token string) error {
 	if masterAddr == "" {
-		log.Fatal("--join is required in worker mode (e.g. --join http://master:8080)")
+		return errors.New("--join is required in worker mode (e.g. --join http://master:8080)")
 	}
 
 	pools := strings.Split(poolsFlag, ",")
@@ -300,13 +370,10 @@ func runWorker(masterAddr, poolsFlag, token string) {
 	}
 
 	hostname, _ := os.Hostname()
-	workerID := fmt.Sprintf("%s-%d", hostname, os.Getpid())
-
-	log.Printf("Starting Nagare worker (id=%s, pools=%v, master=%s)", workerID, pools, masterAddr)
+	log.Printf("Starting Nagare worker (host=%s, pools=%v, master=%s)", hostname, pools, masterAddr)
 
 	cfg := cluster.RemoteWorkerConfig{
 		MasterAddr:          masterAddr,
-		WorkerID:            workerID,
 		Pools:               pools,
 		Hostname:            hostname,
 		MaxTasks:            4,
@@ -317,22 +384,16 @@ func runWorker(masterAddr, poolsFlag, token string) {
 	}
 
 	rw := cluster.NewRemoteWorker(cfg)
-	if err := rw.Register(); err != nil {
-		log.Fatalf("Failed to register with master: %v", err)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := rw.RegisterContext(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("register with master: %w", err)
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
-	go func() {
-		<-sigChan
-		log.Println("Worker received shutdown signal, stopping...")
-		cancel()
-	}()
 
 	rw.Run(ctx)
 	log.Println("Worker stopped")
+	return nil
 }

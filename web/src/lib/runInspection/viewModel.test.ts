@@ -235,26 +235,15 @@ describe("run inspection view model", () => {
     });
   });
 
-  it("composes exact log selection with the existing auth token query", () => {
+  it("selects the exact log attempt with encoded identifiers", () => {
     expect(
-      inspectionLogStreamURL(
-        "run",
-        { task_attempt_id: "opaque-log-attempt", exact: true },
-        "secret +/token"
-      )
-    ).toBe("/api/runs/run/tasks/opaque-log-attempt/logs?token=secret%20%2B%2Ftoken&exact=true");
-    expect(
-      inspectionLogStreamURL("run", {
-        task_attempt_id: "opaque-log-attempt",
+      inspectionLogStreamURL("run #7", {
+        task_attempt_id: "map[0]@g2",
         exact: true,
       })
-    ).toBe("/api/runs/run/tasks/opaque-log-attempt/logs?exact=true");
+    ).toBe("/api/runs/run%20%237/tasks/map%5B0%5D%40g2/logs?exact=true");
     expect(
-      inspectionLogStreamURL(
-        "run",
-        { task_attempt_id: "legacy-log-attempt", exact: false },
-        "secret"
-      )
-    ).toBe("/api/runs/run/tasks/legacy-log-attempt/logs?token=secret");
+      inspectionLogStreamURL("run", { task_attempt_id: "legacy-log-attempt", exact: false })
+    ).toBe("/api/runs/run/tasks/legacy-log-attempt/logs");
   });
 });

@@ -217,6 +217,41 @@ func TestAutoscaler_ScalesUpWhenQueueExceedsThreshold(t *testing.T) {
 	}
 }
 
+func TestAutoscaler_PersistsWorkerRegistrationBeforeSpinUpReturns(t *testing.T) {
+	provider := &earlyRegisterProvider{}
+	stats := &fakeStatsSource{stats: map[string]PoolStats{"default": {Pool: "default", QueuedTasks: 2}}}
+	cfg := config.AutoscalerConfig{Enabled: true, ScaleUpThreshold: 1, MaxCloudWorkers: 1}
+	a, instances := newTestAutoscaler(cfg, provider, stats)
+	provider.register = func(req SpinUpRequest) {
+		if id, ok := a.TryClaimWorker("worker-ready", req.Pools); !ok || id != req.InstanceID {
+			t.Errorf("registration during spin up = %q, %t", id, ok)
+		}
+	}
+	a.tick(context.Background(), "http://master:8080", "")
+
+	persisted, err := instances.ListActiveInstances()
+	if err != nil || len(persisted) != 1 {
+		t.Fatalf("persisted instances = %v, %v", persisted, err)
+	}
+	if got := persisted[0]; got.WorkerID != "worker-ready" || got.Status != InstanceRunning ||
+		got.ProviderID == "" || got.InstanceType != "test.machine" || got.CostPerHour != 0.1 {
+		t.Errorf("persisted instance lacked registration or provider details: %+v", got)
+	}
+}
+
+type earlyRegisterProvider struct {
+	fakeProvider
+	register func(SpinUpRequest)
+}
+
+func (p *earlyRegisterProvider) SpinUp(ctx context.Context, req SpinUpRequest) (WorkerInstance, error) {
+	p.register(req)
+	inst, err := p.fakeProvider.SpinUp(ctx, req)
+	inst.InstanceType = "test.machine"
+	inst.CostPerHour = 0.1
+	return inst, err
+}
+
 func TestAutoscaler_NoScaleUpBelowThreshold(t *testing.T) {
 	provider := &fakeProvider{}
 	stats := &fakeStatsSource{stats: map[string]PoolStats{

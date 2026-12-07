@@ -11,6 +11,7 @@ import (
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/network"
 	dockerclient "github.com/docker/docker/client"
+	"github.com/docker/docker/errdefs"
 
 	"github.com/alephmelo/nagare/internal/config"
 )
@@ -30,7 +31,7 @@ const (
 // requiring a real Docker daemon.
 type dockerClient interface {
 	// ContainerCreate creates a container and returns its ID.
-	ContainerCreate(ctx context.Context, image string, cmd []string, labels map[string]string, network string) (string, error)
+	ContainerCreate(ctx context.Context, image string, cmd, env []string, labels map[string]string, network string) (string, error)
 	// ContainerStart starts a created container.
 	ContainerStart(ctx context.Context, id string) error
 	// ContainerRemove force-removes a container (running or stopped).
@@ -58,12 +59,13 @@ func newRealDockerClient() (*realDockerClient, error) {
 	return &realDockerClient{cli: cli}, nil
 }
 
-func (r *realDockerClient) ContainerCreate(ctx context.Context, image string, cmd []string, labels map[string]string, networkMode string) (string, error) {
+func (r *realDockerClient) ContainerCreate(ctx context.Context, image string, cmd, env []string, labels map[string]string, networkMode string) (string, error) {
 	resp, err := r.cli.ContainerCreate(
 		ctx,
 		&container.Config{
 			Image:  image,
 			Cmd:    cmd,
+			Env:    env,
 			Labels: labels,
 		},
 		&container.HostConfig{
@@ -89,6 +91,9 @@ func (r *realDockerClient) ContainerStart(ctx context.Context, id string) error 
 
 func (r *realDockerClient) ContainerRemove(ctx context.Context, id string) error {
 	if err := r.cli.ContainerRemove(ctx, id, types.ContainerRemoveOptions{Force: true}); err != nil {
+		if errdefs.IsNotFound(err) {
+			return nil
+		}
 		return fmt.Errorf("docker: ContainerRemove %s: %w", id, err)
 	}
 	return nil
@@ -114,7 +119,7 @@ func (r *realDockerClient) ContainerList(ctx context.Context, labelFilter map[st
 //
 // Each call to SpinUp creates and starts a new Docker container running:
 //
-//	nagare --worker --join <MasterAddr> --pools <pool1,pool2> --token <Token>
+//	nagare --worker --join <MasterAddr> --pools <pool1,pool2>
 //
 // The container must be built from an image that has the nagare binary on
 // PATH (e.g. /usr/local/bin/nagare).  The default image tag is "nagare:latest"
@@ -163,7 +168,7 @@ func (d *DockerProvider) SpinUp(ctx context.Context, req SpinUpRequest) (WorkerI
 		networkMode = "host"
 	}
 
-	// Build the worker command: nagare --worker --join <addr> --pools <p1,p2> [--token <t>]
+	// Pass the worker credential as environment metadata rather than a command argument.
 	masterAddr := req.MasterAddr
 	if d.cfg.MasterAddr != "" {
 		masterAddr = d.cfg.MasterAddr
@@ -174,8 +179,9 @@ func (d *DockerProvider) SpinUp(ctx context.Context, req SpinUpRequest) (WorkerI
 		"--join", masterAddr,
 		"--pools", strings.Join(req.Pools, ","),
 	}
+	var env []string
 	if req.Token != "" {
-		cmd = append(cmd, "--token", req.Token)
+		env = append(env, "NAGARE_WORKER_TOKEN="+req.Token)
 	}
 
 	labels := map[string]string{
@@ -184,14 +190,15 @@ func (d *DockerProvider) SpinUp(ctx context.Context, req SpinUpRequest) (WorkerI
 		labelPools:      strings.Join(req.Pools, ","),
 	}
 
-	containerID, err := d.client.ContainerCreate(ctx, image, cmd, labels, networkMode)
+	containerID, err := d.client.ContainerCreate(ctx, image, cmd, env, labels, networkMode)
 	if err != nil {
 		return WorkerInstance{}, fmt.Errorf("docker provider: SpinUp %s: %w", req.InstanceID, err)
 	}
 
 	if err := d.client.ContainerStart(ctx, containerID); err != nil {
-		// Best-effort cleanup: remove the container we just created.
-		_ = d.client.ContainerRemove(ctx, containerID)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_ = d.client.ContainerRemove(cleanupCtx, containerID)
 		return WorkerInstance{}, fmt.Errorf("docker provider: start container %s: %w", containerID, err)
 	}
 

@@ -99,7 +99,7 @@ func (a *storeAdapter) TerminateInstance(id string, terminatedAt time.Time) erro
 // providerNameFromID extracts the provider name from a Nagare instance ID.
 // Instance IDs follow the format "<provider>-<suffix>" (e.g. "docker-a3f1b2").
 func providerNameFromID(id string) string {
-	if idx := strings.Index(id, "-"); idx != -1 {
+	if idx := strings.Index(id, "-"); idx > 0 {
 		return id[:idx]
 	}
 	return "unknown"

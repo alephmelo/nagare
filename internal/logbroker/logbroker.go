@@ -1,135 +1,124 @@
 package logbroker
 
-import "sync"
+import (
+	"strings"
+	"sync"
+)
 
-// Broker is an in-memory pub/sub hub for task log lines.
-// Each task instance gets its own channel of log lines that
-// subscribers (e.g. SSE handlers) can read in real time.
+const (
+	maxHistoryLines = 2000
+	maxHistoryBytes = 1 << 20
+)
+
+// Broker holds bounded log history while executors are running. Durable
+// output for completed attempts belongs to the store.
 type Broker struct {
 	mu    sync.Mutex
 	tasks map[string]*taskLog
 }
 
 type taskLog struct {
-	mu          sync.Mutex
 	lines       []string
-	subscribers []chan string
+	bytes       int
+	subscribers map[chan string]struct{}
 	closed      bool
-	cleaned     bool // set by Cleanup; distinguishes "never seen" from "fully done"
 }
 
-// NewBroker creates a ready-to-use Broker.
 func NewBroker() *Broker {
 	return &Broker{tasks: make(map[string]*taskLog)}
 }
 
-// Publish appends a line to the task's history and delivers it to all
-// current subscribers. Safe to call concurrently.
-//
-// The send to each subscriber channel is non-blocking: if the channel
-// is full the line is dropped for that subscriber rather than blocking
-// the caller (and holding the lock). A slow SSE consumer will miss
-// lines but will never stall backend goroutines.
+// Publish records a line and delivers it without blocking on slow consumers.
 func (b *Broker) Publish(taskID, line string) {
-	tl := b.getOrCreate(taskID)
+	b.mu.Lock()
+	defer b.mu.Unlock()
 
-	tl.mu.Lock()
-	defer tl.mu.Unlock()
-
-	if tl.closed {
+	task := b.getOrCreate(taskID)
+	if task.closed {
 		return
 	}
-	tl.lines = append(tl.lines, line)
-	for _, ch := range tl.subscribers {
+	if len(line) > maxHistoryBytes {
+		line = strings.Clone(line[:maxHistoryBytes])
+	}
+	for len(task.lines) >= maxHistoryLines || task.bytes+len(line) > maxHistoryBytes {
+		task.bytes -= len(task.lines[0])
+		task.lines[0] = ""
+		task.lines = task.lines[1:]
+	}
+	task.lines = append(task.lines, line)
+	task.bytes += len(line)
+	for ch := range task.subscribers {
 		select {
 		case ch <- line:
 		default:
-			// Subscriber channel full — drop the line for this consumer.
-			// The full output is persisted to the DB at task completion.
 		}
 	}
 }
 
-// Subscribe returns a channel that will receive all log lines for taskID —
-// including lines already published (history replay) — followed by new ones.
-// The returned unsubscribe function must be called to release resources; it
-// closes the channel. The channel is also closed by Close(taskID).
+// Subscribe replays retained history and delivers live lines. The caller must
+// unsubscribe and consult durable task state after subscribing to handle a
+// task that completed concurrently.
 func (b *Broker) Subscribe(taskID string) (<-chan string, func()) {
-	tl := b.getOrCreate(taskID)
+	b.mu.Lock()
+	defer b.mu.Unlock()
 
-	tl.mu.Lock()
-
-	// Buffered enough to hold history + a reasonable burst of live lines.
-	ch := make(chan string, len(tl.lines)+128)
-
-	// Replay history into the buffered channel immediately.
-	for _, line := range tl.lines {
+	task := b.getOrCreate(taskID)
+	ch := make(chan string, len(task.lines)+128)
+	for _, line := range task.lines {
 		ch <- line
 	}
-
-	// If already closed (or cleaned up), seal the channel now and return a no-op unsub.
-	if tl.closed || tl.cleaned {
-		tl.mu.Unlock()
+	if task.closed {
 		close(ch)
 		return ch, func() {}
 	}
-
-	tl.subscribers = append(tl.subscribers, ch)
-	tl.mu.Unlock()
-
-	unsub := func() {
-		tl.mu.Lock()
-		defer tl.mu.Unlock()
-		for i, sub := range tl.subscribers {
-			if sub == ch {
-				tl.subscribers = append(tl.subscribers[:i], tl.subscribers[i+1:]...)
-				close(ch)
-				break
-			}
+	task.subscribers[ch] = struct{}{}
+	return ch, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if _, ok := task.subscribers[ch]; !ok {
+			return
+		}
+		delete(task.subscribers, ch)
+		close(ch)
+		if len(task.subscribers) == 0 && len(task.lines) == 0 {
+			delete(b.tasks, taskID)
 		}
 	}
-
-	return ch, unsub
 }
 
-// Close marks the task as finished, closes all subscriber channels, and
-// retains the history buffer for late subscribers until Cleanup is called.
+// Close closes subscribers and retains history until Cleanup.
 func (b *Broker) Close(taskID string) {
-	tl := b.getOrCreate(taskID)
-
-	tl.mu.Lock()
-	defer tl.mu.Unlock()
-
-	if tl.closed {
-		return
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if task := b.tasks[taskID]; task != nil {
+		task.closeSubscribers()
 	}
-	tl.closed = true
-	for _, ch := range tl.subscribers {
+}
+
+// Cleanup removes an attempt's history and subscriptions after its output
+// has been persisted.
+func (b *Broker) Cleanup(taskID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if task := b.tasks[taskID]; task != nil {
+		task.closeSubscribers()
+		delete(b.tasks, taskID)
+	}
+}
+
+func (b *Broker) getOrCreate(taskID string) *taskLog {
+	task := b.tasks[taskID]
+	if task == nil {
+		task = &taskLog{subscribers: make(map[chan string]struct{})}
+		b.tasks[taskID] = task
+	}
+	return task
+}
+
+func (task *taskLog) closeSubscribers() {
+	task.closed = true
+	for ch := range task.subscribers {
 		close(ch)
 	}
-	tl.subscribers = nil
-}
-
-// Cleanup removes all state for taskID. Call this after the final output has
-// been persisted to the database to free memory.
-func (b *Broker) Cleanup(taskID string) {
-	tl := b.getOrCreate(taskID)
-
-	tl.mu.Lock()
-	defer tl.mu.Unlock()
-
-	tl.lines = nil
-	tl.cleaned = true
-}
-
-// getOrCreate returns the taskLog for taskID, creating it if necessary.
-func (b *Broker) getOrCreate(taskID string) *taskLog {
-	b.mu.Lock()
-	tl, ok := b.tasks[taskID]
-	if !ok {
-		tl = &taskLog{}
-		b.tasks[taskID] = tl
-	}
-	b.mu.Unlock()
-	return tl
+	clear(task.subscribers)
 }

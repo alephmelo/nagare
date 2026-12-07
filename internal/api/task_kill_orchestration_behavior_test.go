@@ -79,7 +79,7 @@ func TestTaskKillRouteResolvesLogicalTaskToCurrentRemoteAttempt(t *testing.T) {
 		nil,
 	)
 	response := httptest.NewRecorder()
-	server.handleKillTask(response, request)
+	server.routes(nil).ServeHTTP(response, request)
 
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%q", response.Code, response.Body.String())

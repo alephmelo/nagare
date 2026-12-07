@@ -1,0 +1,7 @@
+id: ml-experiment-fixture
+description: Verifies the pinned workflow in the ML experiment pack fixture.
+schedule: workflow_dispatch
+tasks:
+  - id: verify
+    type: command
+    command: echo 'ML experiment fixture is ready'

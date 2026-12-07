@@ -7,7 +7,9 @@
   "required": [
     "schema_version",
     "id",
+    "work_item_id",
     "delivery_id",
+    "delivery_digest",
     "idempotency_key",
     "outcome",
     "artifacts",
@@ -20,13 +22,23 @@
     "id": {
       "$ref": "common.schema.json#/$defs/identifier"
     },
+    "work_item_id": {
+      "$ref": "common.schema.json#/$defs/identifier"
+    },
     "delivery_id": {
       "$ref": "common.schema.json#/$defs/identifier"
     },
+    "delivery_digest": {
+      "$ref": "common.schema.json#/$defs/digest"
+    },
+    "approval_id": {
+      "$ref": "common.schema.json#/$defs/identifier"
+    },
+    "policy_grant_id": {
+      "$ref": "common.schema.json#/$defs/identifier"
+    },
     "idempotency_key": {
-      "type": "string",
-      "minLength": 8,
-      "maxLength": 255
+      "$ref": "common.schema.json#/$defs/idempotency_key"
     },
     "outcome": {
       "enum": ["applied", "rejected", "failed"]
@@ -50,5 +62,16 @@
     "recorded_at": {
       "$ref": "common.schema.json#/$defs/timestamp"
     }
+  },
+  "oneOf": [
+    {"required": ["approval_id"]},
+    {"required": ["policy_grant_id"]}
+  ],
+  "if": {"properties": {"outcome": {"const": "applied"}}},
+  "then": {
+    "anyOf": [
+      {"required": ["external_ref"]},
+      {"properties": {"artifacts": {"minItems": 1}}}
+    ]
   }
 }
