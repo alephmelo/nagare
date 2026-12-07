@@ -1,0 +1,11 @@
+{
+  "id": "software-change-draft-pr",
+  "work_item_id": "software-change-work-item",
+  "target": "fixture://github/pulls/101",
+  "artifacts": [
+    {
+      "id": "software-change-patch",
+      "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ]
+}

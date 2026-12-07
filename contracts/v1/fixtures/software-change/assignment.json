@@ -9,8 +9,20 @@
     }
   ],
   "context_refs": [
-    "fixture://github/issues/42",
-    "fixture://repository/commit/0123456789abcdef"
+    {
+      "source_ref": "fixture://github/issues/42",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "trust_class": "repository",
+      "media_type": "text/plain",
+      "size_bytes": 512
+    },
+    {
+      "source_ref": "fixture://repository/commit/0123456789abcdef",
+      "digest": "sha256:8f42088b895b51de49643aa1a33de1c24193bf67b2c724deee2c8ee917d61ae5",
+      "trust_class": "repository",
+      "media_type": "text/plain",
+      "size_bytes": 128
+    }
   ],
   "owned_paths": [
     "internal/example/",
@@ -21,21 +33,27 @@
       "name": "repository",
       "access": "read",
       "constraints": {
-        "repositories": ["fixture/nagare"]
+        "repositories": [
+          "fixture/nagare"
+        ]
       }
     },
     {
       "name": "workspace",
       "access": "write",
       "constraints": {
-        "paths": ["internal/example/"]
+        "paths": [
+          "internal/example/"
+        ]
       }
     },
     {
       "name": "process",
       "access": "execute",
       "constraints": {
-        "commands": ["go test ./internal/example"]
+        "commands": [
+          "go test -race ./internal/example"
+        ]
       }
     }
   ],

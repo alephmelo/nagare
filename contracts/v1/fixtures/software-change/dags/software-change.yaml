@@ -1,0 +1,7 @@
+id: software-change-fixture
+description: Verifies the pinned workflow in the software-change pack fixture.
+schedule: workflow_dispatch
+tasks:
+  - id: verify
+    type: command
+    command: echo 'Software change fixture is ready'

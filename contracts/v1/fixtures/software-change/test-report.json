@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0",
+  "id": "software-change-test-report",
+  "kind": "test-report",
+  "media_type": "application/json",
+  "digest": "sha256:dd510558cd15f38081de5a19d4ad2b62800af3c475a175097def640f9fff0d2c",
+  "size_bytes": 51,
+  "producer": {
+    "run_id": "software-change-run-001",
+    "task_attempt_id": "software-change-implement-attempt-1",
+    "assignment_id": "software-change-implement"
+  },
+  "created_at": "2026-07-27T14:34:00Z",
+  "location": {
+    "kind": "inline",
+    "content": "{\"fixture\":true,\"passed\":true,\"race_detector\":true}"
+  }
+}

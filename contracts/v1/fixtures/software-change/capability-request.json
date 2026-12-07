@@ -10,21 +10,27 @@
       "name": "repository",
       "access": "read",
       "constraints": {
-        "repositories": ["fixture/nagare"]
+        "repositories": [
+          "fixture/nagare"
+        ]
       }
     },
     {
       "name": "workspace",
       "access": "write",
       "constraints": {
-        "paths": ["internal/example/"]
+        "paths": [
+          "internal/example/"
+        ]
       }
     },
     {
       "name": "process",
       "access": "execute",
       "constraints": {
-        "commands": ["go test ./internal/example"]
+        "commands": [
+          "go test -race ./internal/example"
+        ]
       }
     }
   ],

@@ -1,10 +1,12 @@
 {
   "schema_version": "1.0",
   "id": "software-change-execution-approval",
+  "target_kind": "proposal",
   "proposal_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
   "actor": {
     "id": "fixture-user",
-    "channel": "nagare-ui"
+    "channel": "nagare-ui",
+    "kind": "human"
   },
   "decision": "approved",
   "granted_capabilities": [
@@ -12,21 +14,27 @@
       "name": "repository",
       "access": "read",
       "constraints": {
-        "repositories": ["fixture/nagare"]
+        "repositories": [
+          "fixture/nagare"
+        ]
       }
     },
     {
       "name": "workspace",
       "access": "write",
       "constraints": {
-        "paths": ["internal/example/"]
+        "paths": [
+          "internal/example/"
+        ]
       }
     },
     {
       "name": "process",
       "access": "execute",
       "constraints": {
-        "commands": ["go test ./internal/example"]
+        "commands": [
+          "go test -race ./internal/example"
+        ]
       }
     }
   ],

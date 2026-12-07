@@ -10,7 +10,15 @@
       "type": "string",
       "minLength": 2,
       "maxLength": 128,
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    },
+    "core_identifier": {
+      "description": "A Nagare run or exact Task Attempt ID, including mapped attempt generations.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[A-Za-z0-9._:@\\[\\]-]+$",
+      "not": {"enum": [".", ".."]}
     },
     "digest": {
       "type": "string",
@@ -19,6 +27,51 @@
     "timestamp": {
       "type": "string",
       "format": "date-time"
+    },
+    "relative_path": {
+      "description": "A workspace-relative path with portable POSIX separators and canonical path components.",
+      "type": "string",
+      "maxLength": 1024,
+      "pattern": "^\\.?[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*(?:/\\.?[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)*/?$"
+    },
+    "file_path": {
+      "$ref": "#/$defs/relative_path",
+      "not": {"pattern": "/$"}
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 255
+    },
+    "media_type": {
+      "type": "string",
+      "maxLength": 255,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$"
+    },
+    "trust_class": {
+      "enum": ["system", "operator", "organization", "repository", "external", "generated"]
+    },
+    "context_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_ref", "digest", "trust_class", "media_type", "size_bytes"],
+      "properties": {
+        "source_ref": {"type": "string", "format": "uri", "maxLength": 2048},
+        "digest": {"$ref": "#/$defs/digest"},
+        "trust_class": {"$ref": "#/$defs/trust_class"},
+        "media_type": {"$ref": "#/$defs/media_type"},
+        "size_bytes": {"type": "integer", "minimum": 0},
+        "observed_at": {"$ref": "#/$defs/timestamp"},
+        "source_revision": {"type": "string", "minLength": 1, "maxLength": 255},
+        "derived_from": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/digest"},
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "if": {"properties": {"trust_class": {"const": "generated"}}},
+      "then": {"required": ["derived_from"]}
     },
     "capability": {
       "type": "object",
@@ -33,6 +86,7 @@
         },
         "constraints": {
           "type": "object",
+          "minProperties": 1,
           "additionalProperties": true
         }
       }
@@ -53,10 +107,13 @@
     "actor": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "channel"],
+      "required": ["id", "kind", "channel"],
       "properties": {
         "id": {
           "$ref": "#/$defs/identifier"
+        },
+        "kind": {
+          "enum": ["human", "policy"]
         },
         "channel": {
           "$ref": "#/$defs/identifier"

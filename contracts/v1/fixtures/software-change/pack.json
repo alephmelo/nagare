@@ -5,15 +5,12 @@
   "nagare": {
     "minimum_version": "0.5.0"
   },
-  "workflows": [
-    "dags/software-change.yaml"
-  ],
-  "assets": [
-    {
-      "path": "roles/implementer.md",
-      "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
-    }
-  ],
+  "workflows": {
+    "dags/software-change.yaml": "sha256:18a09b8e22e10006c510925c0da82c323a3e4c85d5aaefa416a108636204dbef"
+  },
+  "assets": {
+    "roles/implementer.md": "sha256:a8a601b3b01ed60b353ec96bd32aac035824ed3a8c1632cf70491d75d9f86537"
+  },
   "bindings": {
     "source": "fixture-github",
     "agent": "fixture-agent",
@@ -32,14 +29,27 @@
       "name": "repository",
       "access": "read",
       "constraints": {
-        "repositories": ["configured"]
+        "repositories": [
+          "fixture/nagare"
+        ]
       }
     },
     {
       "name": "workspace",
       "access": "write",
       "constraints": {
-        "mode": "isolated"
+        "paths": [
+          "internal/"
+        ]
+      }
+    },
+    {
+      "name": "process",
+      "access": "execute",
+      "constraints": {
+        "commands": [
+          "go test -race ./internal/example"
+        ]
       }
     }
   ],

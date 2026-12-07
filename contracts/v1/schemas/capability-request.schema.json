@@ -44,9 +44,7 @@
       "$ref": "common.schema.json#/$defs/timestamp"
     },
     "idempotency_key": {
-      "type": "string",
-      "minLength": 8,
-      "maxLength": 255
+      "$ref": "common.schema.json#/$defs/idempotency_key"
     }
   }
 }

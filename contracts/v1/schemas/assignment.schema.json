@@ -40,18 +40,14 @@
     "context_refs": {
       "type": "array",
       "items": {
-        "type": "string",
-        "minLength": 1,
-        "maxLength": 2048
+        "$ref": "common.schema.json#/$defs/context_item"
       },
       "uniqueItems": true
     },
     "owned_paths": {
       "type": "array",
       "items": {
-        "type": "string",
-        "minLength": 1,
-        "maxLength": 1024
+        "$ref": "common.schema.json#/$defs/relative_path"
       },
       "uniqueItems": true
     },
@@ -105,9 +101,7 @@
                 "$ref": "common.schema.json#/$defs/identifier"
               },
               "media_type": {
-                "type": "string",
-                "minLength": 3,
-                "maxLength": 255
+                "$ref": "common.schema.json#/$defs/media_type"
               },
               "schema": {
                 "type": "string",
@@ -130,9 +124,7 @@
       "uniqueItems": true
     },
     "idempotency_key": {
-      "type": "string",
-      "minLength": 8,
-      "maxLength": 255
+      "$ref": "common.schema.json#/$defs/idempotency_key"
     }
   }
 }

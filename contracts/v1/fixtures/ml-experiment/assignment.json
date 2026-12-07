@@ -9,8 +9,20 @@
     }
   ],
   "context_refs": [
-    "fixture://datasets/binary-classification-v1",
-    "fixture://requirements/model-quality-v1"
+    {
+      "source_ref": "fixture://datasets/binary-classification-v1",
+      "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "trust_class": "organization",
+      "media_type": "text/plain",
+      "size_bytes": 512
+    },
+    {
+      "source_ref": "fixture://requirements/model-quality-v1",
+      "digest": "sha256:5acf31d57a154c6dd6ff07c020aec9072ba86b6cbd4f7a9514acefc76f8155f4",
+      "trust_class": "operator",
+      "media_type": "text/plain",
+      "size_bytes": 128
+    }
   ],
   "owned_paths": [
     "fixture-output/ml-experiment/"
@@ -20,21 +32,27 @@
       "name": "dataset",
       "access": "read",
       "constraints": {
-        "datasets": ["binary-classification-v1"]
+        "datasets": [
+          "binary-classification-v1"
+        ]
       }
     },
     {
       "name": "workspace",
       "access": "write",
       "constraints": {
-        "paths": ["fixture-output/ml-experiment/"]
+        "paths": [
+          "fixture-output/ml-experiment/"
+        ]
       }
     },
     {
       "name": "process",
       "access": "execute",
       "constraints": {
-        "commands": ["python -m fixture.evaluate"]
+        "commands": [
+          "python -m fixture.evaluate"
+        ]
       }
     }
   ],
