@@ -1,0 +1,7 @@
+id: hello_world
+description: "Print a greeting when run manually"
+schedule: "workflow_dispatch"
+tasks:
+  - id: greet
+    type: command
+    command: "echo 'Hello, World!'"
